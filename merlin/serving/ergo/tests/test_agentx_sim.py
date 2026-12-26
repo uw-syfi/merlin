@@ -9,7 +9,7 @@ import pytest
 
 from merlin.serving.ergo.service import settings as S
 from merlin.serving.ergo.sim import ErgoCostConfig, ErgoCostModel, agentx
-from merlin.serving.ergo.sim.sim_runner import AcceptProcess
+from merlin.serving.ergo.sim.sim_runner import AcceptProcess, ForcedAccept
 from merlin.sim.schema import StepSummary
 
 
@@ -55,8 +55,8 @@ def test_paging_and_the_j1048_only_term_are_separate():
     served, run = ErgoCostModel(ErgoCostConfig.c32_served()), ErgoCostModel(ErgoCostConfig.c32_j1048())
     pre = StepSummary("prefill", 4, 4, True, prefill_tokens=4096, prefill_chunk=1024, mean_context=100_000,
                       extra={"piece_context": 400_000, "after_decode": True})
-    assert served.price_step(pre).total_ms == pytest.approx(715.5 + 80.6 + 95.2 + 40.0, abs=0.5)
-    assert run.price_step(pre).total_ms - served.price_step(pre).total_ms == pytest.approx(290.0)
+    assert served.price_step(pre).total_ms == pytest.approx(715.5 + 80.6 + 95.2 + 40.0 - 48.2, abs=0.5)
+    assert run.price_step(pre).total_ms - served.price_step(pre).total_ms == pytest.approx(290.0 + 48.2, abs=0.1)  # (no pipelined loop then)
     paged = replace(pre, host_kv_fills=100, host_kv_spills=100)
     assert served.price_step(paged).total_ms - served.price_step(pre).total_ms == pytest.approx(44.0)
 
@@ -70,6 +70,30 @@ def test_accept_process_is_reproducible_and_differs_between_requests():
     assert rates == [rate(b, r) for r in range(60)]
     assert 1.7 < sum(rates) / 60 < 2.4
     assert max(rates) - min(rates) > 0.4
+
+
+def test_forced_acceptance_holds_its_mean_for_every_request_and_length():
+    p = ForcedAccept(seed=1)
+    for rid in range(5):
+        for n, al in enumerate(ForcedAccept.LENGTHS, 1):
+            ks = [p.accept(rid, n) for _ in range(500)]
+            assert sum(ks) / 500 + 1 == pytest.approx(al, abs=0.004) and max(ks) - min(ks) <= 1 and max(ks) <= n
+    with pytest.raises(ValueError):
+        ForcedAccept((2.5,))
+    kw = dict(lanes=4, window_s=120.0, grace_s=30.0, warmup_per_lane=2)
+    slow, fast = (agentx.run_agentx("C32", _corpus(), accept=a, **kw) for a in ((1.0,) * 6, "forced"))
+    assert fast["tpot_ms_p50"] < 0.6 * slow["tpot_ms_p50"]
+
+
+def test_prefill_moe_layer_matches_the_device_bench_and_moves_the_step_by_its_own_ms():
+    m = ErgoCostModel(ErgoCostConfig.c32_served())
+    for rows, ms in ((4096, 6.16), (2048, 5.03), (1024, 4.51)):
+        assert m.prefill_moe_layer_ms(rows, 4) == pytest.approx(ms, abs=0.03)
+    pre = StepSummary("prefill", 4, 4, True, prefill_tokens=4096, prefill_chunk=1024, mean_context=100_000,
+                      extra={"piece_context": 400_000})
+    # 1 ms less per layer: 63 layers, of which the step overlaps 10 %
+    faster = ErgoCostModel(ErgoCostConfig.c32_served().with_overrides({"prefill_moe_coll_ms": 0.45}))
+    assert m.price_step(pre).total_ms - faster.price_step(pre).total_ms == pytest.approx(56.7, abs=0.1)
 
 
 def _corpus(traces: int = 4, turns: int = 14) -> list[dict]:
@@ -119,6 +143,6 @@ def test_cli(tmp_path, capsys):
     path, out = tmp_path / "corpus.jsonl", tmp_path / "out.json"
     path.write_text("".join(json.dumps(r) + "\n" for r in _corpus()), encoding="utf-8")
     assert agentx.main(["--profile", "C32", "--corpus", str(path), "--entries", "4", "--lanes", "4", "--window-s", "60",
-                        "--cost", "host_kv_fill_ms_per_page=0.7", "--json-out", str(out)]) == 0
+                        "--cost", "host_kv_fill_ms_per_page=0.7", "--accept", "forced", "--json-out", str(out)]) == 0
     assert "tok/s/chip" in capsys.readouterr().out
     assert json.loads(out.read_text(encoding="utf-8"))[0]["profile"] == "C32"

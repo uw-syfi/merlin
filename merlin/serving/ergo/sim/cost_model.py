@@ -15,8 +15,8 @@ Supports overriding individual L1 kernel costs from a 1-chip (`trn2.3xlarge`) co
 onto full 16-chip C32/C1 workloads on CPU.
 
 Measured step laws (`StepLaw`): the served tables (`c32_served`, `c1_dspark`) are anchored on the wall time between
-consecutive step starts of the one-hour runs j1048 (C32) and j1049 (C1). The components above then only say how a
-what-if override scales the step: cost = law x components(config) / components(the table's own config). The laws were
+consecutive step starts of the one-hour runs j1048 (C32) and j1049 (C1). The components above then only say by how
+much a what-if override moves the step: cost = law + components(config) - components(the table's own config). The laws were
 fitted on the first half of each window and checked on the second (`docs/SIMULATOR_WORKFLOW.md`, 2C):
   - global CP attention costs each sequence its OWN context: every rank scans its stripe of every sequence's pages, so
     a decode step grows with the SUM of the live contexts and a prefill step with the sum over its pieces (an SP
@@ -170,7 +170,11 @@ class ErgoCostConfig:
         copies contend across ranks, so 0.2-0.74 is the honest range.
 
         A prefill step that follows a decode step takes longer than one that follows a prefill step (the law's case):
-        +31 to +82 ms in every recorded C32 run but one (c32_j1048)."""
+        +31 to +82 ms in every recorded C32 run but one (c32_j1048).
+
+        The law's runs predate the pipelined prefill MoE loop (#102): one served layer takes 6.16 ms with it and 7.01
+        without at 4,096 rows (device bench 4b625f4c), so a full prefill step is 63 x 0.85 x 0.9 = 48 ms shorter here
+        than the law. That gain was measured on a layer alone, not in a step, and not on C1 (left out there)."""
         return cls(
             name="ergo-c32-served",
             prefill_lnc_balance=True,
@@ -187,8 +191,20 @@ class ErgoCostConfig:
             host_kv_fill_ms_per_page=0.22,
             host_kv_spill_ms_per_page=0.22,
             prefill_interleave_ms=40.0,
+            # One served prefill MoE layer alone, back to back on 64 ranks with recorded skew: 6.16 / 5.03 / 4.51 ms at
+            # 4,096 / 2,048 / 1,024 valid rows (device bench 4b625f4c), = 3.95 + 2.21 x rows / 4,096. Only that sum is
+            # measured, not the split below; the whole step stays the law's. (The older tables' 14.7 ms is j540's.)
+            prefill_moe_coll_ms=1.45,
+            prefill_moe_fixed_ms=0.0,
+            prefill_moe_item_compute_ms=0.141,  # (0.226 without the pipelined loop: +0.85 ms per 4,096 rows)
+            prefill_moe_item_epilogue_ms=0.080,
             law="c32",
         )
+
+    @classmethod
+    def c32_law(cls) -> "ErgoCostConfig":
+        """The configuration C32_LAW was measured on: the served one without the pipelined prefill MoE loop."""
+        return replace(cls.c32_served(), name="ergo-c32-law", prefill_moe_item_compute_ms=0.226)
 
     @classmethod
     def c32_j1048(cls) -> "ErgoCostConfig":
@@ -196,7 +212,7 @@ class ErgoCostConfig:
         (0.93 ms per page) and +330 ms, not +40, per prefill step that follows a decode step. The latter has no known
         mechanism: the same engine configuration shows +34 ms in j1046's short stages, and j1048's own excess decays
         over its hour. Treat it as a property of that run, and as a risk for any other hour-long one."""
-        return replace(cls.c32_served(), name="ergo-c32-j1048", host_kv_fill_ms_per_page=0.93,
+        return replace(cls.c32_law(), name="ergo-c32-j1048", host_kv_fill_ms_per_page=0.93,
                        host_kv_spill_ms_per_page=0.93, prefill_interleave_ms=330.0)
 
     @classmethod
@@ -537,14 +553,13 @@ class ErgoCostModel:
             return cost
         ref_cfg = _LAW_TABLES[c.law]()
         ref = self._components(step) if c == ref_cfg else ErgoCostModel(ref_cfg)._components(step)
-        # The law's wall time holds the reference's host gap; what-if overrides scale the device part by their components.
-        device = max(1.0, self._law_ms(step) - ref.host_ms) * cost.device_ms / ref.device_ms
-        scale = device / cost.device_ms
-        breakdown = {k: v if k in ("host_gap", "host_kv_dma") else v * scale for k, v in cost.breakdown.items()}
+        # The law's wall time holds the reference's host gap. A what-if moves the step by what its components move (ms).
+        device = max(1.0, self._law_ms(step) - ref.host_ms + cost.device_ms - ref.device_ms)
+        breakdown = {**cost.breakdown, "law_residual": device - cost.device_ms}  # measured, in no component (or < 0)
         if step.step_kind == "prefill" and step.extra.get("after_decode") and c.prefill_interleave_ms:
             device += c.prefill_interleave_ms
             breakdown["prefill_interleave"] = c.prefill_interleave_ms
         return replace(cost, device_ms=device, breakdown=breakdown)
 
 
-_LAW_TABLES = {"c32": ErgoCostConfig.c32_served, "c1": ErgoCostConfig.c1_dspark}
+_LAW_TABLES = {"c32": ErgoCostConfig.c32_law, "c1": ErgoCostConfig.c1_dspark}

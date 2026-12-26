@@ -142,6 +142,35 @@ class AcceptProcess:
         self._state.pop(rid, None)
 
 
+class ForcedAccept:
+    """Forced acceptance (SemiAnalysis's speed-run rule): a verify block of n drafts commits a fixed mean number of
+    tokens (`lengths[n - 1]`, bonus token included) whatever the text. Error diffusion per request and draft length:
+    each block commits one of the two integers around the mean. The seed only sets where each request's diffusion
+    starts."""
+
+    LENGTHS = (1.85, 2.52, 3.06, 3.44, 3.73, 3.96, 4.07, 4.28)  # n = 1 .. 8
+
+    def __init__(self, lengths: tuple[float, ...] = LENGTHS, seed: int = 0) -> None:
+        if any(not 1.0 <= al <= n + 1 for n, al in enumerate(lengths, 1)):
+            raise ValueError(f"acceptance lengths {lengths}: length n must be within 1 .. n + 1")
+        self.lengths, self.seed = tuple(lengths), seed
+        self._owed: dict[int, dict[int, float]] = {}  # rid -> n -> accepted drafts owed so far
+
+    def accept(self, rid: int, n: int) -> int:
+        if n > len(self.lengths):
+            raise ValueError(f"no forced acceptance length for {n} drafts")
+        owed = self._owed.setdefault(rid, {})
+        if n not in owed:
+            owed[n] = random.Random(f"{self.seed}:{rid}:{n}").random()
+        owed[n] += self.lengths[n - 1] - 1.0
+        k = min(n, int(owed[n] + 1e-9))
+        owed[n] -= k
+        return k
+
+    def forget(self, rid: int) -> None:
+        self._owed.pop(rid, None)
+
+
 class ErgoSimRunner(ModelRunner):
     """Virtual-clock `ModelRunner` for CPU replay of Ergo's real scheduler and KV cache."""
 
@@ -160,7 +189,7 @@ class ErgoSimRunner(ModelRunner):
         dspark_n: int = 0,
         mean_accept_drafts: float = 2.0,
         clock: VirtualClock | None = None,
-        accept: AcceptProcess | None = None,
+        accept: AcceptProcess | ForcedAccept | None = None,
     ) -> None:
         self.groups = groups
         self.cost_model = cost_model or ErgoCostModel(ErgoCostConfig.c32_dspark())
@@ -251,7 +280,7 @@ class ErgoSimRunner(ModelRunner):
 
 
 def build_engine(prof: Any, cost_model: StepCostModel, *, mean_accept_drafts: float = 2.0,
-                 accept: AcceptProcess | None = None, scheduler_factory: Any = None) -> tuple[ErgoSimRunner, Any]:
+                 accept: AcceptProcess | ForcedAccept | None = None, scheduler_factory: Any = None) -> tuple[ErgoSimRunner, Any]:
     """The runner and the real scheduler of a (resolved) service profile, sharing one virtual clock."""
     from merlin.serving.ergo.neuron.engine import layout as LY
     from merlin.serving.ergo.service.scheduler import make_scheduler

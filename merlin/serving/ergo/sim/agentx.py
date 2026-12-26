@@ -9,10 +9,13 @@ Per request: TTFT and latency count from the harness's send; TPOT = (last - firs
 interactivity = 1000 / p90 TPOT. tok/s/chip = (input + output tokens of the requests finished by window + grace) /
 (window + grace if any request was cut, else the last response) / chips.
 
-Not modeled: the served tokens' text (acceptance is `AcceptProcess`), harness dispatch latency, failures other than the
+Draft acceptance is an input: "real" (`AcceptProcess`, fitted on recorded blocks), "forced" (`ForcedAccept`: the fixed
+tokens per verify step of SemiAnalysis's speed runs), or a tuple of such lengths for 1, 2, ... drafts.
+
+Not modeled: the served tokens' text, harness dispatch latency, failures other than the
 frontend's span check. C1's ahead-dispatched verify blocks are priced by their measured step interval, not simulated.
 
-  python -m merlin.serving.ergo.sim.agentx --profile C32 --corpus traces.jsonl [--entries 393] [--seeds 3]
+  python -m merlin.serving.ergo.sim.agentx --profile C32 --corpus traces.jsonl [--accept forced] [--seeds 3]
 """
 
 from __future__ import annotations
@@ -31,7 +34,7 @@ from merlin.sim.schema import StepCostModel
 from . import agentx_corpus as AC
 from .agentx_harness import GRACE_S, WINDOW_S, HarnessReplay
 from .cost_model import ErgoCostConfig, ErgoCostModel
-from .sim_runner import AcceptProcess, build_engine
+from .sim_runner import AcceptProcess, ForcedAccept, build_engine
 
 ENTRIES = 393  # the one-hour tasks' corpus entries
 LANES = {"C1": 1}  # else 32
@@ -55,8 +58,8 @@ class ErgoEngine:
 
     STALL_S, MAX_STALLS = 0.005, 1_000_000
 
-    def __init__(self, prof: S.Profile, cost_model: StepCostModel, *, accept: AcceptProcess | None = None,
-                 scheduler_factory: Any = None):
+    def __init__(self, prof: S.Profile, cost_model: StepCostModel, *,
+                 accept: AcceptProcess | ForcedAccept | None = None, scheduler_factory: Any = None):
         self.runner, self.sched = build_engine(prof, cost_model, accept=accept, scheduler_factory=scheduler_factory)
         self.cost_model, self.chips, self.accept = cost_model, self.runner.timing.chips, accept
         self.clock = self.runner.timing.clock
@@ -178,20 +181,25 @@ def summarize(reqs: list[dict[str, Any]], end_s: float, chips: int) -> dict[str,
 
 
 def run_agentx(profile: str | S.Profile, rows: list[dict], *, lanes: int | None = None, cost: Any = None,
-               cost_overrides: dict[str, Any] | None = None, accept_seed: int = 0, scheduler_factory: Any = None,
+               cost_overrides: dict[str, Any] | None = None, accept: str | tuple[float, ...] = "real",
+               accept_seed: int = 0, scheduler_factory: Any = None,
                **harness: Any) -> dict[str, Any]:
     """One run of `profile` (as served: `settings.get`) on the corpus rows; `harness`: `ErgoHarnessReplay`'s options."""
     prof = S.get(profile) if isinstance(profile, str) else profile
     cfg = cost or ErgoCostConfig.from_profile(prof.name, dspark_on=prof.dspark_n > 0)
     if cost_overrides:
         cfg = cfg.with_overrides(cost_overrides)
-    accept = AcceptProcess(accept_seed) if prof.dspark_n > 0 else None
-    engine = ErgoEngine(prof, ErgoCostModel(cfg), accept=accept, scheduler_factory=scheduler_factory)
+    if accept == "real":
+        process = AcceptProcess(accept_seed)
+    else:
+        process = ForcedAccept(ForcedAccept.LENGTHS if accept == "forced" else accept, accept_seed)
+    engine = ErgoEngine(prof, ErgoCostModel(cfg), accept=process if prof.dspark_n > 0 else None,
+                        scheduler_factory=scheduler_factory)
     replay = ErgoHarnessReplay(engine, rows, lanes=lanes or LANES.get(prof.name, 32),
                                **{"frontend": FRONTEND, "template_tokens": TEMPLATE_TOKENS, **harness})
     replay.run()
     res = replay.result()
-    res.update(profile=prof.name, cost_model=cfg.name, accept_seed=accept_seed)
+    res.update(profile=prof.name, cost_model=cfg.name, accept=accept, accept_seed=accept_seed)
     return res
 
 
@@ -207,19 +215,22 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--lanes", type=int)
     ap.add_argument("--window-s", type=float, default=WINDOW_S)
     ap.add_argument("--grace-s", type=float, default=GRACE_S)
+    ap.add_argument("--accept", default="real",
+                    help="real | forced | tokens per verify step for 1, 2, ... drafts, comma-separated")
     ap.add_argument("--seeds", type=int, default=1, help="acceptance seeds (the corpus and the lanes stay the same)")
     ap.add_argument("--json-out", type=Path)
     a = ap.parse_args(argv)
     prof = S.get(a.profile)
     if a.override:
         prof = replace(prof, **{k: type(getattr(prof, k))(v) for k, v in _parse_kv(a.override).items()})
+    accept = a.accept if a.accept in ("real", "forced") else tuple(float(x) for x in a.accept.split(","))
     rows = AC.load_corpus(a.corpus, a.entries)
     out = []
     for seed in range(a.seeds):
-        r = run_agentx(prof, rows, lanes=a.lanes, cost_overrides=_parse_kv(a.cost) or None, accept_seed=seed,
-                       window_s=a.window_s, grace_s=a.grace_s)
+        r = run_agentx(prof, rows, lanes=a.lanes, cost_overrides=_parse_kv(a.cost) or None, accept=accept,
+                       accept_seed=seed, window_s=a.window_s, grace_s=a.grace_s)
         out.append(r)
-        print(f"{prof.name} [{r['cost_model']}] seed {seed}: {r['tok_per_s_per_chip']:.1f} tok/s/chip, P90 "
+        print(f"{prof.name} [{r['cost_model']}, {a.accept}] seed {seed}: {r['tok_per_s_per_chip']:.1f} tok/s/chip, P90 "
               f"{r['p90_interactivity']:.2f} tok/s/user (median {r['median_interactivity']:.2f}), TTFT p50 "
               f"{r['ttft_s_p50']:.1f} s p90 {r['ttft_s_p90']:.1f} s, hit {100 * r['hit_rate']:.1f} %, "
               f"{r['requests']} requests, {r['cut']} cut, {r['rejected']} rejected")
