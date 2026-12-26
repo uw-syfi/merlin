@@ -13,6 +13,16 @@ Calibrated directly against verified `trn2.48xlarge` (16 chips / 64 LNC2 cores) 
 Supports overriding individual L1 kernel costs from a 1-chip (`trn2.3xlarge`) contributor's
 `kernel_bench.py --export rows.jsonl` output so 1-core speedups can be projected directly
 onto full 16-chip C32/C1 workloads on CPU.
+
+Measured step laws (`StepLaw`): the served tables (`c32_served`, `c1_dspark`) are anchored on the wall time between
+consecutive step starts of the one-hour runs j1048 (C32) and j1049 (C1). The components above then only say how a
+what-if override scales the step: cost = law x components(config) / components(the table's own config). The laws were
+fitted on the first half of each window and checked on the second (`docs/SIMULATOR_WORKFLOW.md`, 2C):
+  - global CP attention costs each sequence its OWN context: every rank scans its stripe of every sequence's pages, so
+    a decode step grows with the SUM of the live contexts and a prefill step with the sum over its pieces (an SP
+    request's four pieces each scan the whole context). Pricing every row at the longest context was 3.1x too high;
+  - rows only choose the padded bucket (SPMD step), so a decode step is one intercept per bucket;
+  - a host-tier page costs what its copy costs, whichever KV pool it belongs to.
 """
 
 from __future__ import annotations
@@ -26,6 +36,44 @@ from merlin.sim.schema import KernelRow, StepCost, StepSummary, read_jsonl
 NUM_MOE_LAYERS = 63
 NUM_LOCAL_LAYERS = 48
 NUM_GLOBAL_LAYERS = 16
+
+
+@dataclass(frozen=True)
+class StepLaw:
+    """Wall ms of a step (host gap included, host-tier paging excluded), fitted on recorded steps."""
+
+    decode_ms_by_rows: tuple[tuple[int, float], ...]  # (rows per DP group up to, intercept)
+    decode_ms_per_mtok: float  # per 1M tokens of context summed over the decoding sequences
+    prefill_ms_by_chunk: tuple[tuple[int, float], ...]  # (longest piece up to, intercept)
+    prefill_ms_per_4k: float  # per 4,096 prefilled tokens
+    prefill_ms_per_mtok: float  # per 1M tokens of context summed over the prefill pieces
+    # serial speculation (C1): a lone verify block, a lone plain row, and rows of several requests (never verified)
+    verify: tuple[float, float] | None = None  # (ms, ms per 1M context tokens)
+    plain_one: tuple[float, float] | None = None
+    plain_many: tuple[float, float, float] | None = None  # (ms, ms per sequence, ms per 1M context tokens)
+
+
+def _bucket(table: tuple[tuple[int, float], ...], x: float) -> float:
+    return next((ms for hi, ms in table if x <= hi), table[-1][1])
+
+
+C32_LAW = StepLaw(  # j1048 (decode: window's first half; prefill: warm-up, plus j1033's first half for partial steps)
+    decode_ms_by_rows=((8, 107.2), (16, 129.9), (32, 131.3)),
+    decode_ms_per_mtok=14.33,
+    prefill_ms_by_chunk=((128, 337.8), (256, 395.1), (512, 645.0), (1024, 715.5)),
+    prefill_ms_per_4k=80.6,
+    prefill_ms_per_mtok=237.9,
+)
+C1_LAW = StepLaw(  # j1049, window's first half
+    decode_ms_by_rows=((1, 51.8), (8, 53.0)),
+    decode_ms_per_mtok=5.7,
+    prefill_ms_by_chunk=((128, 300.0), (512, 604.0), (1024, 759.2)),
+    prefill_ms_per_4k=177.2,
+    prefill_ms_per_mtok=189.1,
+    verify=(51.88, 19.97),
+    plain_one=(51.8, 6.4),
+    plain_many=(53.0, 1.79, 5.7),
+)
 
 
 @dataclass(frozen=True)
@@ -83,6 +131,9 @@ class ErgoCostConfig:
     pipelined: bool = False  # ERGO_PIPELINE=1 hides host gap on decode steps (block > 1)
     host_kv_fill_ms_per_page: float = 0.08  # host DRAM -> HBM DMA per global KV page
     host_kv_spill_ms_per_page: float = 0.05
+    # ── Measured anchor ───────────────────────────────────────────────────────
+    law: str = ""  # "c32" | "c1": anchor on the measured StepLaw; "" = components only (tables of older configurations)
+    prefill_interleave_ms: float = 0.0  # extra per prefill step that follows a decode step (see c32_served)
 
     @classmethod
     def c32_plain(cls) -> "ErgoCostConfig":
@@ -111,12 +162,17 @@ class ErgoCostConfig:
         )
 
     @classmethod
-    def c32_s16mixk(cls) -> "ErgoCostConfig":
-        """Calibrated to j1046/j1048 C32 s16mixk (6-bit E4M1, nkiv, block_rows=32:2, pre_rowcoll=1,
-        ERGO_CP_SHARED_S=7, ERGO_CP_FLAT_BANKS=2, ERGO_KV_SLAB v3 ~1.0 ms/op; override host_kv_* to 3.5 for
-        pre-fix j1048 slab v2 or 0.35 for target bench rate)."""
+    def c32_served(cls) -> "ErgoCostConfig":
+        """The served C32 profile (E4M1, 16 slots per group, adaptive n = 3 / 6, nkiv, block_rows 32:2, KV slab v3).
+
+        Paging: j1048's bursts cost 0.74 ms per page over the window (slab v2; j1033's per-page path 0.61); slab v3 ran
+        one rank's op stream in 3.0 s against 10.2 s, so 0.74 x 0.294 = 0.22. No v3 run at 64 ranks exists: the host
+        copies contend across ranks, so 0.2-0.74 is the honest range.
+
+        A prefill step that follows a decode step takes longer than one that follows a prefill step (the law's case):
+        +31 to +82 ms in every recorded C32 run but one (c32_j1048)."""
         return cls(
-            name="ergo-c32-e4m1-s16mixk",
+            name="ergo-c32-served",
             prefill_lnc_balance=True,
             decode_block_layers=2,
             decode_a_out_sync_bug=False,
@@ -128,9 +184,20 @@ class ErgoCostConfig:
             dspark_batched=True,
             host_gap_decode_ms=7.8,
             host_gap_prefill_ms=7.8,
-            host_kv_fill_ms_per_page=1.0,
-            host_kv_spill_ms_per_page=1.0,
+            host_kv_fill_ms_per_page=0.22,
+            host_kv_spill_ms_per_page=0.22,
+            prefill_interleave_ms=40.0,
+            law="c32",
         )
+
+    @classmethod
+    def c32_j1048(cls) -> "ErgoCostConfig":
+        """The served table with what was particular to run j1048, both from its window's first half: slab v2 paging
+        (0.93 ms per page) and +330 ms, not +40, per prefill step that follows a decode step. The latter has no known
+        mechanism: the same engine configuration shows +34 ms in j1046's short stages, and j1048's own excess decays
+        over its hour. Treat it as a property of that run, and as a risk for any other hour-long one."""
+        return replace(cls.c32_served(), name="ergo-c32-j1048", host_kv_fill_ms_per_page=0.93,
+                       host_kv_spill_ms_per_page=0.93, prefill_interleave_ms=330.0)
 
     @classmethod
     def c1_dspark(cls) -> "ErgoCostConfig":
@@ -149,18 +216,25 @@ class ErgoCostConfig:
             pipelined=True,
             host_gap_decode_ms=0.5,
             host_gap_prefill_ms=3.0,
+            host_kv_fill_ms_per_page=0.61,  # per-page path (no slab on C1), j1033
+            host_kv_spill_ms_per_page=0.61,
+            law="c1",
         )
 
     @classmethod
     def from_profile(cls, profile_name: str, dspark_on: bool = True) -> "ErgoCostConfig":
+        """The table of a service profile. C32 is the served E4M1 configuration; C32F8 / C32E4 / C32E4S keep the older
+        8-slot tables. Plain decode (dspark_n=0) was last measured on the older engine: its table is c32_plain."""
         key = profile_name.upper()
         if key == "C1":
             return cls.c1_dspark()
-        if key in ("C32S16", "C32_S16MIXK"):
-            return cls.c32_s16mixk() if dspark_on else cls.c32_plain()
-        if key == "C32":
-            return cls.c32_dspark() if dspark_on else cls.c32_plain()
-        return cls.c32_dspark() if dspark_on else cls.c32_plain()
+        if not dspark_on:
+            return cls.c32_plain()
+        if key in ("C32", "C32S16", "C32B8"):  # (C32B8: the same blocks and weights; its decode is up to 15 % slower)
+            return cls.c32_served()
+        if key == "C32J1048":
+            return cls.c32_j1048()
+        return cls.c32_dspark()
 
     def with_overrides(self, overrides: dict[str, Any]) -> "ErgoCostConfig":
         kw: dict[str, Any] = {}
@@ -181,6 +255,12 @@ class ErgoCostConfig:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+def _decode_context(step: StepSummary) -> float:
+    """Context tokens summed over the decoding sequences (a summary without it: mean, else longest, x sequences)."""
+    tot = step.extra.get("context_tokens")
+    return float(tot) if tot is not None else float((step.mean_context or step.max_context) * max(1, step.decode_seqs))
 
 
 class ErgoCostModel:
@@ -332,7 +412,8 @@ class ErgoCostModel:
             row_bucket = 32.0
         else:
             row_bucket = 64.0
-        ctx_k = max(8.0, step.max_context / 1024.0)
+        # A sequence scans its own context, so the batch's cost follows the mean (the calibration jobs ran equal contexts).
+        ctx_k = max(8.0, (_decode_context(step) / max(1, step.decode_seqs)) / 1024.0)
 
         # 1. Decode MoE (63 layers: j350 / j414 / j417 / j538 / v10.11)
         if is_c1_mode and rows_per_group <= 1.5 and not is_verify:
@@ -428,7 +509,42 @@ class ErgoCostModel:
             },
         )
 
-    def price_step(self, step: StepSummary) -> StepCost:
+    def _components(self, step: StepSummary) -> StepCost:
+        return self._price_prefill(step) if step.step_kind == "prefill" else self._price_decode_or_verify(step)
+
+    def _law_ms(self, step: StepSummary) -> float:
+        """The measured wall ms of the step under this table's own configuration."""
+        law = C1_LAW if self.cfg.law == "c1" else C32_LAW
         if step.step_kind == "prefill":
-            return self._price_prefill(step)
-        return self._price_decode_or_verify(step)
+            pieces = step.extra.get("piece_context")
+            if pieces is None:
+                pieces = step.mean_context * max(1, step.groups_busy)
+            return (_bucket(law.prefill_ms_by_chunk, step.prefill_chunk or step.prefill_tokens)
+                    + law.prefill_ms_per_4k * step.prefill_tokens / 4096.0 + law.prefill_ms_per_mtok * pieces / 1e6)
+        ctx_m = _decode_context(step) / 1e6
+        if step.verify_blocks and law.verify:
+            return law.verify[0] + law.verify[1] * ctx_m
+        if law.plain_one and step.decode_seqs <= 1:
+            return law.plain_one[0] + law.plain_one[1] * ctx_m
+        if law.plain_many:
+            return law.plain_many[0] + law.plain_many[1] * step.decode_seqs + law.plain_many[2] * ctx_m
+        rows = step.extra.get("max_group_rows") or step.decode_rows / max(1, self.cfg.groups)
+        return _bucket(law.decode_ms_by_rows, rows) + law.decode_ms_per_mtok * ctx_m
+
+    def price_step(self, step: StepSummary) -> StepCost:
+        cost, c = self._components(step), self.cfg
+        if not c.law:
+            return cost
+        ref_cfg = _LAW_TABLES[c.law]()
+        ref = self._components(step) if c == ref_cfg else ErgoCostModel(ref_cfg)._components(step)
+        # The law's wall time holds the reference's host gap; what-if overrides scale the device part by their components.
+        device = max(1.0, self._law_ms(step) - ref.host_ms) * cost.device_ms / ref.device_ms
+        scale = device / cost.device_ms
+        breakdown = {k: v if k in ("host_gap", "host_kv_dma") else v * scale for k, v in cost.breakdown.items()}
+        if step.step_kind == "prefill" and step.extra.get("after_decode") and c.prefill_interleave_ms:
+            device += c.prefill_interleave_ms
+            breakdown["prefill_interleave"] = c.prefill_interleave_ms
+        return replace(cost, device_ms=device, breakdown=breakdown)
+
+
+_LAW_TABLES = {"c32": ErgoCostConfig.c32_served, "c1": ErgoCostConfig.c1_dspark}

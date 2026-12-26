@@ -103,15 +103,15 @@ def test_real_scheduler_replay_c32_and_c1_and_ab(tmp_path: Path):
     trace = build_synthetic_trace("agentx-mini", seed=7)
     plain = run_replay("C32", trace, profile_overrides={"dspark_n": 0, "dspark_batch": 0})
     dspark = run_replay("C32", trace)
-    dspark_fixed = run_replay("C32", trace, cost_overrides={"decode_a_out_sync_bug": False})
+    dspark_slow = run_replay("C32", trace, cost_overrides={"decode_cp_flat_v2": False})  # (what-if: the older kernel)
 
     assert plain.completed_requests == len(trace)
     assert dspark.completed_requests == len(trace)
     assert dspark.verify_steps > 0
     assert plain.verify_steps == 0
     assert dspark.cache_read_pct > 40.0
-    assert dspark_fixed.mean_decode_step_ms < dspark.mean_decode_step_ms
-    assert dspark_fixed.tok_per_s_per_chip > dspark.tok_per_s_per_chip
+    assert dspark.mean_decode_step_ms < dspark_slow.mean_decode_step_ms
+    assert dspark.tok_per_s_per_chip > dspark_slow.tok_per_s_per_chip
 
     # C1 single-request replay also completes cleanly on the real DSparkScheduler.
     c1_trace = build_synthetic_trace("single-long", seed=3)
@@ -125,12 +125,12 @@ def test_real_scheduler_replay_c32_and_c1_and_ab(tmp_path: Path):
     rc = replay_main([
         "--profile", "C32",
         "--trace", "single-long",
-        "--compare-cost", "decode_a_out_sync_bug=false",
+        "--compare-cost", "decode_cp_flat_v2=false",
         "--json-out", str(out_json),
     ])
     assert rc == 0
     data = json.loads(out_json.read_text(encoding="utf-8"))
-    assert data["candidate"]["tok_per_s_per_chip"] > data["baseline"]["tok_per_s_per_chip"]
+    assert data["candidate"]["tok_per_s_per_chip"] < data["baseline"]["tok_per_s_per_chip"]
 
 
 def test_kernel_bench_ref_export_and_skew_stats(tmp_path: Path):

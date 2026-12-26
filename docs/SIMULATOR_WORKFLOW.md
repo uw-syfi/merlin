@@ -28,7 +28,7 @@ pytest -q merlin/api merlin/bench merlin/sim
 
 ### B. Scheduler-in-the-loop virtual-clock replay (real Ergo scheduler on CPU)
 
-Instead of duplicating scheduler logic in a separate simulator, [`ErgoSimRunner`](../merlin/serving/ergo/sim/sim_runner.py) plugs directly into Ergo's real `Scheduler`, `BatchSpecScheduler`, and `KVGroup` prefix cache, pricing each real `StepBatch` through [`ErgoCostModel`](../merlin/serving/ergo/sim/cost_model.py) (calibrated within ±7% across `j350`/`j358`/`j504`/`j538`/`j540`/`j565`):
+Instead of duplicating scheduler logic in a separate simulator, [`ErgoSimRunner`](../merlin/serving/ergo/sim/sim_runner.py) plugs directly into Ergo's real `Scheduler`, `BatchSpecScheduler`, and `KVGroup` prefix cache, pricing each real `StepBatch` through [`ErgoCostModel`](../merlin/serving/ergo/sim/cost_model.py) (calibration: section C):
 
 ```bash
 # 1. Baseline C32 batched DSPARK replay (<1 s on CPU):
@@ -39,16 +39,45 @@ python3 -m merlin.serving.ergo.sim.replay --profile C32 --trace agentx-medium \
     --compare-profile decode_target_ms=400
 
 # 3. Price an engine or kernel improvement before touching hardware (with per-component breakdown):
-#    e.g., fixing the block=1 NeuronOps._timed() self.a_out sync stall + flat decode kernel v2:
+#    e.g., what the flat decode kernel v2 and the 7-way shared CP read are worth (turn them off):
 python3 -m merlin.serving.ergo.sim.replay --profile C32 --trace agentx-long \
-    --compare-cost decode_a_out_sync_bug=false,decode_cp_flat_v2=true
+    --compare-cost decode_cp_flat_v2=false,decode_cp_shared_s=1
 
 #    You can also pass a ServingStudioSim text-generation-session-execution-v2 .csv trace directly:
 python3 -m merlin.serving.ergo.sim.replay --profile C32 --trace /path/to/trace.csv \
     --compare-cost prefill_hot_expert_cap_items=6.0
 ```
 
+#### One-hour AgentX runs, closed loop
+
+`agentx.py` replays the harness itself (lanes at their seeded start, primers, warm-up, handoff, think times, subagents, joins, recycling) from the pinned corpus against the real scheduler and KV cache, so the cache hit rate, the request gaps, paging and queueing are predicted, not read from a run. One C32 hour takes about two minutes on one core:
+
+```bash
+python3 -m merlin.serving.ergo.sim.agentx --profile C32 --seeds 3            # 393 traces, 32 lanes, 3,600 s + 30 s
+python3 -m merlin.serving.ergo.sim.agentx --profile C32 --cost host_kv_fill_ms_per_page=0.7,host_kv_spill_ms_per_page=0.7
+```
+
+`--seeds` varies the draft acceptance only; report the spread, not one seed.
+
 ### C. Verify simulator calibration
+
+The served C32 and C1 tables are anchored on step laws fitted on the first half of the one-hour runs j1048 (C32) and j1049 (C1). On the second half:
+
+| Steps | model / measured | median error | before (`--profile C32` / `C1`) |
+|---|---|---|---|
+| C32 verify, no paging burst | 0.99 | 2.6 % | 4.37 |
+| C1 verify / shared plain / prefill | 1.00 / 0.99 / 1.01 | 1.3 / 1.1 / 2.1 % | 1.01 / 0.64 / 1.14 |
+
+Closed loop, whole window, mean of 4 seeds (j1048 replayed with its own scheduler and the `c32_j1048` table):
+
+| Run | tok/s/chip | P90 tok/s/user | hit rate | TTFT p50 / p90 (s) |
+|---|---|---|---|---|
+| j1048 (C32) measured | 1,414 | 2.62 | 0.950 | 14.8 / 103 |
+| j1048 simulated | 1,417 | 2.87 | 0.947 | 10.1 / 84 |
+| j1049 (C1) measured | 392 | 11.5 | 0.949 | 2.5 / 21 |
+| j1049 simulated | 392 | 11.6 | 0.945 | 2.4 / 20 |
+
+Known limits: C32 paging and prefill steps vary far more than the per-page and per-step means (j1048's first half was slower and its second half faster than simulated: P90 2.18 / 3.36 against 2.9 / 2.8); slab v3 paging has no 64-rank measurement; the sim issues about a quarter fewer page copies than j1048 did.
 
 ```bash
 python3 -m merlin.sim align merlin/serving/ergo/sim/baselines/alignment.json --strict
