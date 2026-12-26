@@ -36,6 +36,9 @@ The ranks and the frontend run through this module (`rank_worker`, `serve`), whi
 prefix cache decided it, each request's prefill chunks, each rank's host-buffer counters, each request's token ids. At the
 very end a planted fault (one stale page, or one stale KDA state, on one rank's host copy) shows that the comparison sees one.
 
+The KDA faults are asked `FREE`, a question whose answer hangs on that state, on the M documents; it is asked of a, b and c
+like the chain's other questions, and as it asks for no record the 90% line leaves it out.
+
 Bytes (`ReadBack`, LINES_BYTES). An answer is a weak witness of a stale KDA state (j58: it moved in 1 of 4 groups), so each
 prefill rank also reads the bytes back from the device: a spill's pages and KDA snapshot slot, and the pages and KDA slot of
 the request that a reload filled. That covers, on every rank: the spill's gathers, the copies to the host, the entry's host
@@ -138,8 +141,19 @@ def ask_text(i: int) -> str:
 @dataclasses.dataclass
 class Prompt:
     ids: list
-    want: str  # the code of the first record asked for
+    want: str | None  # the code of the first record asked for (None: `free`)
     page: int  # the page that record starts in
+
+
+FREE = "Make up the next ten records of the ledger, in the same form, one per line, and nothing else."
+# (Chosen on the fp32 CPU reference, group 0's M document: with one rank's KDA state another entry's, the first 48 tokens of its
+# answer move for 8 of 8 ranks, those of the copy question for 1 of 8. The names it makes up are near ties.)
+
+
+def free(tok, led: Ledger, r: int) -> Prompt:
+    """The prompt of r + N + 2 tokens that asks for no record (FREE): its answer hangs on the KDA state."""
+    q = tok(f"\n<|user|>{FREE}<|assistant|><think></think>", add_special_tokens=False).input_ids
+    return Prompt(led.ids[:r + N + 2 - len(q)] + q, None, r // PAGE - 1)
 
 
 def question(tok, led: Ledger, r: int, where: float, among=None, record: int | None = None) -> Prompt:
@@ -168,6 +182,7 @@ class Doc:
         b.at, b.code = {**a.at, **b.at}, {**a.code, **b.code}
         self.turn = question(tok, b, self.r3, 0.6, new)
         self.next = [question(tok, b, self.r3, 0.4, old), question(tok, b, self.r3, 0.3, new)]
+        self.free = free(tok, b, self.r3)
 
 
 def reference() -> dict:
@@ -519,11 +534,11 @@ def repeats(answers: list, stub: bool = False) -> dict:
                 if (at := differ(b["tokens"], a["tokens"])) is not None:
                     bad.append(dict(case=a["case"], at=at, texts=[b.get("text"), a.get("text")]))
         out[name] = dict(pairs=n, differ=bad)
-    asked = [a["ok"] for arm in ("C", "D", "Db") for a in pick(answers, arm)]
+    asked = [a["ok"] for arm in ("C", "D", "Db") for a in pick(answers, arm) if a["ok"] is not None]
     out["right"] = [sum(asked), len(asked)]
     sizes: dict = collections.defaultdict(list)
     for a in answers:
-        if a["arm"] in ("C", "D", "Db"):
+        if a["arm"] in ("C", "D", "Db") and a["ok"] is not None:
             sizes[a["case"].split()[1] + (" next turn" if a["arm"] == "Db" else "")].append(a["ok"])
     out["right_by_size"] = {k: [sum(v), len(v)] for k, v in sizes.items()}  # (where a low share comes from)
     why = [f"repeats {k}: {len(out[k]['differ'])} of {out[k]['pairs']} differ" for k in ("alone", "next turn")
@@ -540,7 +555,8 @@ def show(answers: list, rep: dict) -> None:
     for a in answers:
         if (k := (a["arm"], a["case"])) not in seen:
             seen.add(k)
-            print("TEXT", a["arm"], a["case"], "right" if a["ok"] else "NOT RIGHT", repr(a.get("text", "")[:160]), flush=True)
+            print("TEXT", a["arm"], a["case"], {True: "right", False: "NOT RIGHT", None: "free"}[a["ok"]],
+                  repr(a.get("text", "")[:160]), flush=True)
     for name in REPEATS:
         print("REPEAT", name, rep[name]["pairs"], "pairs,", len(rep[name]["differ"]), "differ", flush=True)
         for d in rep[name]["differ"]:
@@ -739,7 +755,7 @@ class Client:
         with open(self.out / "answers.jsonl", "a") as f:
             for (g, name, p, _, r), (resp, t, a, ch) in zip(cases, got, strict=True):
                 text, use = resp["choices"][0]["text"], resp["usage"]
-                row = dict(arm=arm, way=way, case=f"g{g} {name}", g=g, tokens=t["tokens"], ok=p.want in text, kind=a["kind"],
+                row = dict(arm=arm, way=way, case=f"g{g} {name}", g=g, tokens=t["tokens"], ok=None if p.want is None else p.want in text, kind=a["kind"],
                            r=a["r"], want_r=0 if arm == "C" else r, group=a["group"], hid=a["hid"], rid=a["rid"],
                            cached=use["prompt_tokens_details"]["cached_tokens"], place=use["glm_place"], chunks=ch, text=text)
                 self.answers.append(row)
@@ -771,8 +787,10 @@ def plan(docs: dict) -> dict:
         same[arm] += [(arm, "four", [q(g, s, 0) for g in GROUPS]) for _ in range(2) for s in sizes]
         same[arm] += [(arm, "all", [q(g, s, k) for k in (1, 2) for s in sizes for g in GROUPS])
                       for _ in range(3 if arm == "D" else 2)]
-    chain = lambda arm, salt, reps: [(arm, "alone", [n(g, s, k, salt)]) for _ in range(reps) for s in sizes[:2]  # noqa: E731
-                                     for k in range(2) for g in GROUPS]
+    w = lambda g, salt: (g, f"{sizes[1]} free", docs[g, sizes[1]].free, f"g{g}{salt}", docs[g, sizes[1]].r3)  # noqa: E731
+    chain = lambda arm, salt, reps: [(arm, "alone", [x]) for _ in range(reps) for x in  # noqa: E731
+                                     [n(g, s, k, salt) for s in sizes[:2] for k in range(2) for g in GROUPS]
+                                     + [w(g, salt) for g in GROUPS]]
     return dict(cold=cold, D=same["D"], H=same["H"], Db=chain("Db", "b", 2), Dc=chain("Dc", "c", 1), Da=chain("Da", "a", 1),
                 Ha=chain("Ha", "a", 2))
 
@@ -846,7 +864,8 @@ def run(c: Client, docs: dict, res: dict, faults: bool, save, at_once: int = 1) 
                 spec = dict(fault=fault, group=g, salt=f"g{g}a", valid=d.r3, rank=d.next[0].page % 8 if fault == "page" else
                             (2 * g + 1) % 8, index=d.next[0].page // 8)
                 c.plain([(filler(next(seeds)), FAULT + json.dumps(spec), g)])
-                c.ask("fault", "alone", [(g, f"{s} next0", d.next[0], f"g{g}a", d.r3)])
+                c.ask("fault", "alone", [(g, f"{s} next0", d.next[0], f"g{g}a", d.r3) if fault == "page" else
+                                         (g, f"{s} free", d.free, f"g{g}a", d.r3)])
                 a = c.answers[-1]
                 c.rec.read(ranks=True)
                 done = c.rec.faults[-1] if len(c.rec.faults) == len(res["faults"]) + 1 else {}
@@ -936,7 +955,8 @@ def main(a) -> int:
                 svc.wait(90)
             except subprocess.TimeoutExpired:
                 os.killpg(svc.pid, signal.SIGKILL)
-    res["right"] = {arm: [sum(x["ok"] for x in xs), len(xs)] for arm in KINDS if (xs := pick(c.answers, arm))}
+    res["right"] = {arm: [sum(xs), len(xs)] for arm in KINDS
+                    if (xs := [x["ok"] for x in pick(c.answers, arm) if x["ok"] is not None])}
     res["repeats"] = repeats(c.answers, stub)
     res["result"] = verdict(res, c.answers)
     c.rec.read(ranks=True)

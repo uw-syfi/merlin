@@ -49,7 +49,7 @@ def served():
 
 def test_every_question_shares_the_reuse_point_and_one_chunk(docs):
     for d in docs.values():
-        for r, ps in ((d.r, [d.first, *d.qs]), (d.r3, [d.turn, *d.next])):
+        for r, ps in ((d.r, [d.first, *d.qs]), (d.r3, [d.turn, *d.next, d.free])):
             assert {len(p.ids) for p in ps} == {r + B.N + 2} and len({tuple(p.ids) for p in ps}) == len(ps)
             assert len({tuple(p.ids[:r + 1]) for p in ps}) == 1  # (the token at r too: the hit's rule)
             assert all(0 <= p.page < r // PAGE for p in ps)
@@ -57,6 +57,7 @@ def test_every_question_shares_the_reuse_point_and_one_chunk(docs):
         assert d.next[0].page < d.r // PAGE <= d.next[1].page  # (one from the first generation, one from the second)
     copy_ = TOK("Copy").input_ids[0]  # a question's first word: no question before the prompt's own, so no reply to copy
     assert all(p.ids.count(copy_) == 1 for d in docs.values() for p in [d.first, *d.qs, d.turn, *d.next])
+    assert all(copy_ not in d.free.ids and d.free.want is None for d in docs.values())
     assert docs[0, "S"].qs[0].ids[:PAGE] != docs[1, "S"].qs[0].ids[:PAGE]
 
 
@@ -228,6 +229,16 @@ def k2(monkeypatch):
     monkeypatch.setattr(S, "MTP_K", S.PROFILES["AGENTX_UC_C64"].mtp_k)
 
 
+def test_the_free_question_counts_for_no_record():
+    """Its answers hold no code: the 90% line leaves them out; one that moves is a difference like any other."""
+    res, ans = copy.deepcopy(_res())
+    more = [dict(a, case=f"g{a['g']} M free", ok=None) for a in ans if a["arm"] in ("Db", "Dc", "Da", "Ha")]
+    res["floor"] = B.floor(ans + more)
+    assert B.repeats(ans + more)["right"] == B.repeats(ans)["right"] and B.verdict(res, ans + more)["verdict"] == "PASS"
+    next(a for a in more if a["arm"] == "Ha")["tokens"] = [9]
+    assert B.verdict(res, ans + more)["verdict"] == "FAIL"
+
+
 def _bench(docs, at_once=1, faults=True, **kw):
     c = _Served(32, **kw)
     res = dict(stub=True, counters={}, seconds={}, faults=[], builds=[], floor=None, host=None)
@@ -248,7 +259,7 @@ def test_the_phases_are_admitted_as_the_lines_need_on_the_served_cache(served, k
     assert out["verdict"] == "PASS", out
     assert out["mates"] == {"four": {}, "all": {}} and set(res["floor"]["lines"].values()) == {"EXACT"}
     n = {w: out["ways"][w]["pairs"] for w in out["ways"]}
-    assert n == dict(alone=2 * 2 * 36, four=2 * 4 * 12, all=2 * 5 * 24, chain=3 * 3 * 16), n
+    assert n == dict(alone=2 * 2 * 36, four=2 * 4 * 12, all=2 * 5 * 24, chain=3 * 3 * 20), n
     assert res["host"]["drops"] > 0 and c.c.stats["host_node_drops"] > 0
     two = [a for a in B.pick(c.answers, "H", "all")]
     assert len(two) == 48 and all(a["kind"] == "host" for a in two)
