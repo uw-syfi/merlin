@@ -159,7 +159,7 @@ class SpecStubRunner(ErgoStubRunner):
                 out[rid] = toks[-1]
                 continue
             if sinfo.get("drafts") is not None:  # verify block
-                k = accept_len(sinfo["drafts"], toks)
+                k = accept_len(sinfo["drafts"], toks, sinfo.get("accept"))
                 p = samp[0].start
                 actx = self._ctx(samp[0], p + k + 1) + [toks[k]]
                 self.spec_steps += 1
@@ -197,7 +197,7 @@ def _resolve_ahead(batch: StepBatch, fp) -> StepBatch:
     for t, s in enumerate(pieces):
         seqs.append(replace(s, start=s.start + k, tokens=[toks[t]]))
     seqs += [s for s in batch.seqs if s.rid != rid]
-    return replace(batch, feed=0, seqs=seqs, spec={rid: {"n": info.get("n", n), "drafts": list(dn[:n])}})
+    return replace(batch, feed=0, seqs=seqs, spec={rid: {**info, "ahead": False, "drafts": list(dn[:n])}})
 
 
 class _SpecPending:
@@ -225,6 +225,7 @@ class _SpecPending:
                 o = self.out.get(rid)
                 if isinstance(o, SpecOut):
                     self.g, self.dnext = list(o.tokens), list(o.drafts)
-                    self.k = accept_len(info.get("drafts") or [], o.tokens) if info.get("drafts") is not None else 0
+                    self.k = (accept_len(info["drafts"], o.tokens, info.get("accept"))
+                              if info.get("drafts") is not None else 0)
             self.prev = self.feed = None
         return self.out

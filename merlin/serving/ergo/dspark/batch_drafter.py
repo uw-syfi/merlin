@@ -25,7 +25,7 @@ import os
 import torch
 import torch.nn.functional as F
 
-from .accept import SpecOut, accept_len
+from .accept import FORCE, SpecOut, accept_len, device_drafts
 from .drafter import AG_ALIGN, BIG, CH_PRE, EMPTY, Drafter, _bucket, _ctx_kv, _ctx_write, _neox, _pad_zero, _rms, \
     neox_tables
 
@@ -93,7 +93,7 @@ def accept_b(pair, prow, dr, *, world: int, B: int, S: int):
     """Batched device accept: pair [world * T * 2] at the S head rows of each of B rids (prow [B * S]) ->
     g [B, S] (target argmax, lowest rank on ties), k [B] (leading drafts dr [B, S - 1] matching g), and
     anchors g[b, k]. A short block (n_i < S - 1) arrives padded with its last row and drafts past n_i = -1,
-    so k <= n_i."""
+    so k <= n_i. FORCE in dr counts as a match (accept.py, forced acceptance)."""
     dev = prow.device
     pr = pair.view(world, -1, 2).index_select(1, prow)                          # [world, B*S, 2]
     vals, ids = pr[..., 0], pr[..., 1]
@@ -104,7 +104,7 @@ def accept_b(pair, prow, dr, *, world: int, B: int, S: int):
     alive = torch.ones(B, dtype=torch.long, device=dev)
     k = torch.zeros(B, dtype=torch.long, device=dev)
     for i in range(S - 1):
-        alive = alive * (dr[:, i] == g[:, i]).long()
+        alive = alive * ((dr[:, i] == g[:, i]).long() + (dr[:, i] == FORCE).long())
         k = k + alive
     anchor = g.gather(1, k.view(B, 1)).view(B)
     return g, k, anchor
@@ -455,7 +455,7 @@ class BatchDrafter(Drafter):
                     rr = [where[(rid, s_.start)] for s_ in ps]
                     rr = rr + [rr[-1]] * (S - len(rr))
                     ni = len(ps) - 1
-                    drs[b, :ni] = torch.tensor(list(info["drafts"])[:ni], dtype=torch.long)
+                    drs[b, :ni] = torch.tensor(device_drafts(info, ni, info["drafts"]), dtype=torch.long)
                     p0 = ps[0].start
                 else:  # one sampled row (plain decode / prefill end): k = 0, the anchor follows it
                     last = ps[-1]
@@ -564,7 +564,7 @@ class BatchDrafter(Drafter):
             elif verify:
                 tokens = [int(pt[(rid, s_.start)]) for s_ in ps]
             if verify:
-                k = accept_len(list(info["drafts"])[:ni], tokens)
+                k = accept_len(list(info["drafts"])[:ni], tokens, info.get("accept"))
                 self.stats["verify"] += 1
                 self.stats["accepted"] += k
                 self.stats["verify_n%d" % ni] = self.stats.get("verify_n%d" % ni, 0) + 1

@@ -26,6 +26,8 @@ import os
 
 from merlin.serving.ergo.neuron.engine.batch import PAGE_TOKENS as PAGE, RING_PAGES, SeqRows, StepBatch, window_first_page
 
+from merlin.serving.ergo.dspark.accept import AcceptPlan
+
 from .scheduler import Scheduler
 
 
@@ -47,6 +49,7 @@ class BatchSpecScheduler(Scheduler):
         self.drafts: dict[int, list] = {}  # rid -> the engine's latest proposal
         self.tracked: set[int] = set()
         self.stats.update(spec_steps=0, spec_tokens=0, spec_accepted=0, spec_blocks=0)
+        self.accept = AcceptPlan()
         # dspark_adaptive / ERGO_DSPARK_ADAPTIVE=1 (8ba765c, verified j1046): split each group's verify rows between
         # long (n=dspark_n) and short (n=ADAPT_SHORT) blocks by row budget; rank full-accept rids first.
         self.adaptive = bool(getattr(prof, "dspark_adaptive", False)) or os.environ.get("ERGO_DSPARK_ADAPTIVE", "0") == "1"
@@ -114,7 +117,7 @@ class BatchSpecScheduler(Scheduler):
                         and r.max_tokens - len(r.out) - 1 >= n and self.prof.max_context - (r.L + len(r.out)) - 1 >= n):
                     rows[s.group] += n
                     seqs.extend(self._verify_rows(r, s, d[:n]))
-                    spec[r.rid] = {"n": n, "drafts": list(d[:n]), "g": r.group}
+                    spec[r.rid] = {"n": n, "drafts": list(d[:n]), "g": r.group, **self.accept.entry(n)}
                     self.stats["spec_blocks"] += 1
                 else:
                     seqs.append(s)
@@ -172,7 +175,7 @@ class BatchSpecScheduler(Scheduler):
                 k = n if (m > 0 and len(d) >= n and room >= n) else S
                 m -= k == n
                 out.extend(self._verify_rows(r, s, d[:k]))
-                spec[r.rid] = {"n": k, "drafts": list(d[:k]), "g": r.group}
+                spec[r.rid] = {"n": k, "drafts": list(d[:k]), "g": r.group, **self.accept.entry(k)}
                 self.stats["spec_blocks"] += 1
                 key = "spec_blocks_long" if k == n else "spec_blocks_short"
                 self.stats[key] = self.stats.get(key, 0) + 1
@@ -229,7 +232,7 @@ class BatchSpecScheduler(Scheduler):
                 out.append(s)
                 continue
             out.extend(self._verify_rows(r, s, d[:k]))
-            spec[r.rid] = {"n": k, "drafts": list(d[:k]), "g": r.group}
+            spec[r.rid] = {"n": k, "drafts": list(d[:k]), "g": r.group, **self.accept.entry(k)}
             self.stats["spec_blocks"] += 1
             key = "spec_blocks_long" if k == n else "spec_blocks_short"
             self.stats[key] = self.stats.get(key, 0) + 1
@@ -266,7 +269,7 @@ class BatchSpecScheduler(Scheduler):
         spec = batch.spec or {}
         if not spec:
             return super().complete(batch, tokens)
-        from merlin.serving.ergo.dspark.accept import SpecOut, accept_len
+        from merlin.serving.ergo.dspark.accept import SpecOut, accept_len, committed
         verify = {rid for rid, info in spec.items() if info.get("drafts") is not None}
         toks = {}
         for rid, res in tokens.items():
@@ -281,16 +284,18 @@ class BatchSpecScheduler(Scheduler):
         emitted = super().complete(StepBatch(batch.step, batch.kind, rest, batch.ops), toks) if rest else []
         for rid in sorted(verify):
             r = self.reqs.get(rid)
+            res = tokens.get(rid)
+            if r is None or r.finish is not None or not isinstance(res, SpecOut):
+                self.accept.drop(spec[rid], len(spec[rid]["drafts"]))
             if r is None:
                 continue
-            res = tokens.get(rid)
             if r.finish is None and isinstance(res, SpecOut):
-                k = accept_len(spec[rid]["drafts"], res.tokens)
+                k = accept_len(spec[rid]["drafts"], res.tokens, spec[rid].get("accept"))
                 self.full[rid] = k == len(spec[rid]["drafts"])
                 self.lastk[rid] = (len(spec[rid]["drafts"]), k)
                 self.stats["spec_accepted"] += k
                 got = []
-                for tok in res.tokens[:k + 1]:
+                for tok in committed(spec[rid]["drafts"], res.tokens, k):
                     r.out.append(int(tok))
                     self.stats["decode_tokens"] += 1
                     self.stats["spec_tokens"] += 1
@@ -305,6 +310,7 @@ class BatchSpecScheduler(Scheduler):
                         self.stats["finished"] += 1
                         break
                 r.pos += len(got)
+                self.accept.count(len(spec[rid]["drafts"]), k, len(got))
                 emitted.extend(got)
                 keep_from = (r.pos - 1) // PAGE - (RING_PAGES - 1)
                 kv = self.kv[r.group]

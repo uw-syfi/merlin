@@ -133,7 +133,7 @@ def _resolve_ahead(batch: StepBatch, res: dict, drafter) -> StepBatch:
     n = len(pieces) - 1
     seqs = [_rep(s, start=s.start + k, tokens=[g[k]] if t_of[id(s)] == 0 else [d[t_of[id(s)] - 1]])
             if id(s) in t_of else s for s in batch.seqs]
-    return _rep(batch, seqs=seqs, feed=0, spec={rid: {"n": info.get("n", n), "drafts": d[:n]}})
+    return _rep(batch, seqs=seqs, feed=0, spec={rid: {**info, "ahead": False, "drafts": d[:n]}})
 
 
 class _Done:
