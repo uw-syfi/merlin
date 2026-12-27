@@ -145,8 +145,8 @@ def serve(prof: S.Profile, replica: int, link: LeaderLink, parent_pid: int | Non
         now = time.monotonic()
         if now - last_stats > 1.0:
             last_stats = now
-            late = {"late_graphs": runner.late_graphs()} if hasattr(runner, "late_graphs") else {}
-            link.send(("stats", {**sched.state(), **late}))
+            extra = {k: getattr(runner, k)() for k in ("late_graphs", "host_tier") if hasattr(runner, k)}
+            link.send(("stats", {**sched.state(), **extra}))
 
 
 def main(argv=None) -> None:

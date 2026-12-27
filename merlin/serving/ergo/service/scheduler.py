@@ -124,7 +124,7 @@ class Scheduler:
             self.smap = StripeMap(groups, gp, cp // groups, split_from, split_rep)
             self.gpool = GlobalPool(gp, smap=self.smap)
             self.nk = self.smap.nkeys
-        self.kv = [KVGroup(gp, lp, hp, prefix=prof.prefix_cache, gpool=self.gpool) for _ in range(groups)]
+        self.kv = [KVGroup(gp, lp, hp, prefix=prof.prefix_cache, gpool=self.gpool, host_local=prof.host_local_pages) for _ in range(groups)]
         if cp > 1:
             shared: list = []
             for g, kv in enumerate(self.kv):
