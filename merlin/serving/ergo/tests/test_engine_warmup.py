@@ -461,7 +461,7 @@ def test_c32e4_profile_plan_builds_every_batch(name, split, gp):
 
     prof = S.get(name)
     lay = PRESETS[prof.layout]
-    assert prof.global_pages == gp and SHARDS_FOR[lay.name] == "v1-c32-e4m1"
+    assert prof.global_pages == gp and SHARDS_FOR[lay.name] == "v1-c32-e4m1-exact"
     assert "ERGO_MOE_ONE_COPY=1" in prof.env
     sm = StripeMap(lay.attn_dp, prof.global_pages - 1, 2, lay.kv_split_from // 128, lay.kv_split_rep_pages or None)
     assert sm.R == (gp - 1) - split

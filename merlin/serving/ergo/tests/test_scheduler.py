@@ -296,7 +296,7 @@ def test_c32b8_is_the_e4m1_bundle():
 
     a, f8 = S.PROFILES["C32B8"], S.PROFILES["C32F8"]
     p, env = S.get("C32B8"), _env("C32B8")
-    assert p.layout == "v1cpsg8-c32-e4m1-s2000" and SHARDS_FOR[p.layout] == "v1-c32-e4m1"
+    assert p.layout == "v1cpsg8-c32-e4m1-s2000" and SHARDS_FOR[p.layout] == "v1-c32-e4m1-exact"
     assert p.global_pages == 10400 and a.global_pages == a.dspark_batch_global_pages == 10400
     assert p.dspark_n == 6 and p.dspark_batch == 1 and "ERGO_DSPARK_WINDOW" not in env
     eo = p.engine_options.split(";")

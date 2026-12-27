@@ -16,8 +16,8 @@ CW = 512 bytes = 128 uint32 words — into 3 * 128 words:
     w2 = c2 | ((c3 >> 2) & 0x03030303)        c3 = ((w0 << 6) & 0xC0..) | ((w1 << 4) & 0x30..) | ((w2 << 2) & 0x0C..)
 
 48 MiB per expert instead of 64 (-3.94 GiB of HBM per core at E_L=4 x 63 layers). Bytes with bits [1:0] != 00
-(d >= 12: a few down_proj rows of layers 5 / 61 / 62) round to nearest even first; error <= 2^-8 / 192 of the
-channel max (~2.1e-5 rel Frobenius).
+(d >= 12: down_proj rows of six experts in layers 5 / 59 / 61 / 62) would round to nearest even (error <= 2^-8 / 192 of
+the channel max); the served shards hold those experts in an exact form instead (`tools/exact_experts.py`).
 """
 
 from __future__ import annotations
@@ -84,8 +84,18 @@ def kw(L) -> dict:
     return dict(e4m1=SPLIT_MODE) if packed(L) else {}
 
 
-def e4m1_weight(w_k: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, int]:
-    """Kernel-layout FP8 weight tensor [E, n * 2048] -> (packed int32 [E, n * 384], rounded FP8 tensor, n_rounded)."""
+def pack_rounded(w_k: torch.Tensor) -> tuple[torch.Tensor, int]:
+    """Kernel-layout FP8 weight tensor [E, n * 2048] -> (packed int32 [E, n * 384], weights rounded). A layer with
+    rounded weights is never served (`ep_layer_weights` refuses it): `tools/exact_experts.py` replaces it."""
     u8 = w_k.contiguous().view(torch.uint8)
     q = round_e4m1_u8(u8)
-    return pack_rows(q), q.view(w_k.dtype), int((q != u8).sum())
+    return pack_rows(q), int((q != u8).sum())
+
+
+def e4m1_weight(w_k: torch.Tensor) -> torch.Tensor:
+    """Kernel-layout FP8 weight tensor [E, n * 2048] -> packed int32 [E, n * 384]; ValueError if a weight would be
+    rounded (the served weights are the checkpoint's)."""
+    packed, n = pack_rounded(w_k)
+    if n:
+        raise ValueError(f"{n} expert weights have no E4M1 value: build exact shards (tools/exact_experts.py)")
+    return packed

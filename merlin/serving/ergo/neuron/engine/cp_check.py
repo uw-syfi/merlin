@@ -2,11 +2,11 @@
 
     # truncated real model (layers 0-3) with small per-stripe pools, requests longer than one stripe; then the
     # CPU reference replay (host, no device) of the same batches:
-    python -m merlin.serving.ergo.neuron.engine.cp_check device --weights shards:/scratch/models/ergo/shards-v1-c32:4 \
+    python -m merlin.serving.ergo.neuron.engine.cp_check device --weights shards:/scratch/models/ergo/shards-v1-c32-exact:4 \
         --global-pages 48 --workload '[{"len": 15000}, {"len": 3000}, {"len": 700}]' --out $A
     python -m merlin.serving.ergo.neuron.engine.cp_check ref --run $A/run.pkl --out $A
     # full model, a needle beyond the v1-lite cap (262k tokens per DP group):
-    python -m merlin.serving.ergo.neuron.engine.cp_check device --weights shards:/scratch/models/ergo/shards-v1-c32 \
+    python -m merlin.serving.ergo.neuron.engine.cp_check device --weights shards:/scratch/models/ergo/shards-v1-c32-exact \
         --global-pages 2048 --local-pages 256 --workload '[{"needle": 300000, "depth": 0.12}]' --max-tokens 24 --out $A
 
     # the standard fr-restart case (run it before changing a default device path; j437 / j444 / j451 caught the nki2
@@ -397,7 +397,7 @@ def main(argv=None) -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("mode", choices=["device", "ref"])
     ap.add_argument("--layout", default="v1cp-c32")
-    ap.add_argument("--weights", default="shards:/scratch/models/ergo/shards-v1-c32:4")
+    ap.add_argument("--weights", default="shards:/scratch/models/ergo/shards-v1-c32-exact:4")
     ap.add_argument("--global-pages", type=int, default=48, help="per rank (= per stripe), incl. the scratch page")
     ap.add_argument("--local-pages", type=int, default=64)
     ap.add_argument("--chunk", type=int, default=1024)
