@@ -45,6 +45,7 @@ class Profile:
     preempt_oop: bool = True  # preempt and requeue on page-allocation failure
     admit_age_hits: bool = True  # preserve hit-first order among aged requests
     admit_hit_first: bool = False  # admit waiting cache hits (deepest first) before cold prompts
+    admit_least_work: bool = False  # with admit_hit_first: order by fewest uncached prompt tokens, not deepest hit
     sp_resume_min: int = 0  # > 0: run SP prefill for prefix-hit follow-ups with >= N uncached tokens
     sp_oldest: bool = False  # run SP prefill for the oldest prefilling request even when others wait
     # DSPARK speculative decoding
@@ -188,6 +189,17 @@ PROFILES["C32"] = replace(
     env=_env_set(_S16.env, ERGO_KV_SLAB=1, ERGO_DSPARK_ADAPTIVE=1),
     dspark_batch_env=_env_set(_S16.dspark_batch_env, ERGO_CP_SHARED_S=7, ERGO_CP_FLAT_BANKS=2),
     engine_options=_env_set(_S16.engine_options, local_attn="nkiv"),
+)
+
+# C32 with 4 requests at a time per group: the drafter rings and local pages this frees become global pages. Each
+# request decodes faster and longer sessions stay cached, but more requests wait for a slot. So the shortest prefill
+# goes first, and a request that has waited 15 minutes goes before all younger ones. Not the default.
+C32S4_LOCAL_PAGES, C32S4_SLOTS = 256, 4
+C32S4_GLOBAL_PAGES = hbm.fit_global_pages("C32", "fp8", C32S4_LOCAL_PAGES, C32S4_SLOTS, C32_DRAFT_WINDOW)
+PROFILES["C32S4"] = replace(
+    PROFILES["C32"], name="C32S4", max_seqs=C32S4_SLOTS, dspark_track_per_group=C32S4_SLOTS, local_pages=C32S4_LOCAL_PAGES,
+    global_pages=C32S4_GLOBAL_PAGES, dspark_batch_global_pages=C32S4_GLOBAL_PAGES,
+    admit_least_work=True, admit_age_s=900.0, admit_age_hits=False,
 )
 
 
