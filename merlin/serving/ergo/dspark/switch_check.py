@@ -378,10 +378,9 @@ def _rank(rank: int, cores: list, port: int, args, watch: _Watch) -> None:
     outs["oracle"] = run("oracle", want, _oracle(outs["wrong"], prompts, n, vocab, wrong=False))
     outs["drafter"] = run("drafter", want)
     hbm("end")
-    tops = torch.zeros(lay.world, 2, dtype=torch.float64)
-    tops[rank] = torch.tensor(peak.result(), dtype=torch.float64)
-    dist.all_reduce(tops)
-    gib = (tops / 2**30).tolist()
+    tops = [torch.zeros(2, dtype=torch.float64) for _ in range(lay.world)]
+    dist.all_gather(tops, torch.tensor(peak.result(), dtype=torch.float64))
+    gib = (torch.stack(tops) / 2**30).tolist()
     gib = [[x + (args.spare_pages / 1024 if x else 0) for x in row] for row in gib]  # (as with every page in the pool)
     res["hbm_peak"] = dict(bar_gib=args.hbm_bar, max_gib=round(max(max(x) for x in gib), 3),
                            ranks_over=[r for r, x in enumerate(gib) if max(x) > args.hbm_bar],
