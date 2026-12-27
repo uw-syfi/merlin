@@ -35,6 +35,7 @@ def test_served_kv_ops_trace_nothing_after_the_warm_up(monkeypatch):
     from .test_kv_slab_cpu import _ops
 
     monkeypatch.setattr(NO, "KV_SLAB", True)
+    monkeypatch.setattr(torch._dynamo.config, "recompile_limit", 64)  # (a wrong mode shows as traces, not as an error)
     ops, traces = _ops(False), []
     comp = lambda f: torch.compile(f, backend=_counting_backend(traces), fullgraph=True, dynamic=False)  # noqa: E731
     ops._r_kvpack, ops._r_kvunpack = comp(NO.kv_pack_body), comp(NO.kv_unpack_body)
@@ -97,3 +98,67 @@ def test_backend_calls_the_watched_function(monkeypatch):
         undo()
         nb._fw_compiler = real
     assert calls == [1]
+
+
+def _rank_with_a_late_graph(counts, rank):
+    from merlin.serving.ergo.neuron.engine import late_graphs as LG
+
+    nb = SimpleNamespace(_EXECUTORS={}, _fw_compiler=lambda gm, ex: SimpleNamespace(cache_key=gm))
+    LG.watch(counts, rank, nb)
+    for i in range(rank):
+        nb._fw_compiler(f"cold{i}", [])
+
+
+def test_ranks_share_the_counts():
+    """As NeuronRunner does it: one array made by rank 0, handed to spawned peers."""
+    import multiprocessing as mp
+
+    from merlin.serving.ergo.neuron.engine import late_graphs as LG
+
+    ctx = mp.get_context("spawn")
+    counts = ctx.RawArray("d", LG.SLOTS * 3)
+    ps = [ctx.Process(target=_rank_with_a_late_graph, args=(counts, r)) for r in (1, 2)]
+    for p in ps:
+        p.start()
+    for p in ps:
+        p.join(60)
+    assert [p.exitcode for p in ps] == [0, 0]
+    got = LG.summary(counts)
+    assert (got["retraced"], got["new"], got["ranks"]) == (0, 3, 2)
+
+
+def test_state_and_service_log_report_late_graphs(monkeypatch, caplog):
+    """worker.serve sends the runner's counts with its stats; the frontend keeps them for /state and logs a change once."""
+    from merlin.serving.ergo.service import settings as S
+    from merlin.serving.ergo.service import worker
+    from merlin.serving.ergo.service.frontend import Service
+
+    late, sent = dict(retraced=64, new=0, ranks=64, max_rank_s=0.4), []
+
+    class Link:
+        def __init__(self):
+            self.calls = 0
+
+        def send(self, msg):
+            sent.append(msg)
+
+        def recv(self, timeout):
+            self.calls += 1
+            return [("stop",)] if self.calls > 1 else []
+    make = worker.make_runner
+
+    def runner(*a):
+        r = make(*a)
+        r.late_graphs, r.close = lambda: late, lambda: None
+        return r
+    monkeypatch.setattr(worker, "make_runner", runner)
+    assert worker.serve(S.get("STUB_SMALL"), 0, Link()) == 0
+    stats = [m for m in sent if m[0] == "stats"]
+    assert stats and stats[0][1]["late_graphs"] == late and "step" in stats[0][1]
+    rep = SimpleNamespace(index=0, stats={})
+    with caplog.at_level(logging.WARNING, logger="ergo.service"):
+        for _ in range(2):
+            Service.on_message(None, rep, stats[0])
+        Service.on_message(None, SimpleNamespace(index=1, stats={}), ("stats", {"late_graphs": dict(late, ranks=0)}))
+    assert rep.stats["late_graphs"] == late
+    assert [r.getMessage() for r in caplog.records] == [f"replica 0: graphs traced after the warm-up: {late}"]
