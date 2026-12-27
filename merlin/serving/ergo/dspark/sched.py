@@ -23,7 +23,7 @@ from __future__ import annotations
 from merlin.serving.ergo.neuron.engine.batch import FEED, PAGE_TOKENS as PAGE, RING_PAGES, SeqRows, StepBatch, window_first_page
 from merlin.serving.ergo.service.scheduler import Scheduler
 
-from .accept import SpecOut, accept_len
+from .accept import AcceptPlan, SpecOut, accept_len, committed
 
 
 class DSparkScheduler(Scheduler):
@@ -35,6 +35,7 @@ class DSparkScheduler(Scheduler):
         self.spec_lres = RING_PAGES + 3  # local pages a helper ring holds at most in a streak (window + new pages,
         #                                  one look-ahead block more when pipelined)
         self.stats.update(spec_steps=0, spec_tokens=0, spec_accepted=0, lsyncs=0, spec_ahead=0)
+        self.accept = AcceptPlan()
         # pipelined verify (schedule_ahead): needs the runner's ahead-verify support (the CP spec stub today; the
         # engine side is part 2 of the design) -> off unless ERGO_DSPARK_AHEAD=1 (or set by a test / runner)
         import os
@@ -148,7 +149,8 @@ class DSparkScheduler(Scheduler):
         for lst in ops:
             lst.extend(extra)
         r.inflight += 1
-        return StepBatch(self.step_no, "decode", seqs, ops, spec={r.rid: {"n": self.n, "drafts": drafts}})
+        return StepBatch(self.step_no, "decode", seqs, ops,
+                         spec={r.rid: {"n": self.n, "drafts": drafts, **self.accept.entry(n)}})
 
     def schedule_ahead(self, inflight: StepBatch):
         """Pipelined DSPARK verify (INTERFACES "Pipelined DSPARK verify"): the verify step after `inflight` (a verify
@@ -203,7 +205,7 @@ class DSparkScheduler(Scheduler):
         ops = self._route_ops(self._take_shared()) if self.cp > 1 else [kv.take_ops() for kv in self.kv]
         r.inflight += 1
         return StepBatch(self.step_no, "decode", seqs, ops, feed=inflight.step,
-                         spec={rid: {"n": self.n, "ahead": True}})
+                         spec={rid: {"n": self.n, "ahead": True, **self.accept.entry(n)}})
 
     def complete(self, batch: StepBatch, tokens: dict) -> list:
         spec = batch.spec
@@ -218,6 +220,8 @@ class DSparkScheduler(Scheduler):
                 toks[rid] = res.tokens[0]
             return super().complete(batch, toks)
         r = self.reqs.get(rid)
+        if r is None or r.finish is not None or res is None:
+            self.accept.drop(info, sum(1 for s in batch.seqs if s.rid == rid) - 1)
         if r is None:
             return []
         emitted = []
@@ -244,10 +248,10 @@ class DSparkScheduler(Scheduler):
         the previous step's proposal (self.drafts, set when that step completed)."""
         n = sum(1 for s in batch.seqs if s.rid == r.rid) - 1
         drafts = info["drafts"] if not info.get("ahead") else self.drafts[r.rid][:n]
-        k = accept_len(drafts, res.tokens)
+        k = accept_len(drafts, res.tokens, info.get("accept"))
         self.stats["spec_accepted"] += k
         emitted = []
-        for tok in res.tokens[:k + 1]:
+        for tok in committed(drafts, res.tokens, k):
             r.out.append(int(tok))
             self.stats["decode_tokens"] += 1
             self.stats["spec_tokens"] += 1
@@ -262,6 +266,7 @@ class DSparkScheduler(Scheduler):
                 self.stats["finished"] += 1
                 break
         r.pos += len(emitted)
+        self.accept.count(n, k, len(emitted))
         return emitted
 
     def _release(self, r) -> None:

@@ -3,9 +3,12 @@
 Loaded through PYTHONPATH in the service process tree. When ERGO_CONSTRUCTOR_AUDIT is set, it wraps only
 `merlin.serving.ergo.neuron.engine.model.ErgoEngine.__init__` (any signature) and appends one JSON line per constructed engine: the
 process's NEURON_RT_VISIBLE_CORES, the class and module of the ops object the engine was built with, the layout the
-engine reports (`self.layout`, if it has one), pid / ppid. It wraps no step, so the candidate may change the engine's
+engine reports (`self.layout`, if it has one), pid / ppid. It wraps the DSPARK drafter's constructor
+(`merlin.serving.ergo.dspark.drafter.Drafter`) the same way and records its attention window and draft length. It wraps
+no step, so the candidate may change the engine's
 step API freely; it only proves which engines ran in which processes on which logical cores, and that none of them
-was built over the CPU reference ops.
+was built over the CPU reference ops. It also records each weight layout (`shards.json`) a process opens, once per
+process: reading one takes less time than the once-a-second scan of weights.py needs to see it.
 """
 import functools
 import importlib.abc
@@ -39,6 +42,33 @@ def _layout(obj):
     return None if lay is None else repr(lay)
 
 
+ENGINE, DRAFTER = "merlin.serving.ergo.neuron.engine.model", "merlin.serving.ergo.dspark.drafter"
+
+
+def _wrap_drafter(module):
+    ctor = module.Drafter.__init__
+
+    @functools.wraps(ctor)
+    def init(self, *args, **kwargs):
+        ctor(self, *args, **kwargs)
+        _record(dict(type="drafter", visible_cores=os.environ.get("NEURON_RT_VISIBLE_CORES"), cls=type(self).__name__,
+                     window=getattr(self, "window", None), draft_tokens=getattr(self, "n", None)))
+
+    module.Drafter.__init__ = init
+
+
+_LAYOUTS = set()
+
+
+def _opened(event, args):
+    if event != "open" or not isinstance(args[0], (str, os.PathLike)):
+        return
+    path = os.fspath(args[0])
+    if isinstance(path, str) and os.path.basename(path) == "shards.json" and path not in _LAYOUTS:
+        _LAYOUTS.add(path)
+        _record(dict(type="layout", path=os.path.realpath(path)))
+
+
 class _Loader(importlib.abc.Loader):
     def __init__(self, original):
         self.original = original
@@ -48,6 +78,8 @@ class _Loader(importlib.abc.Loader):
 
     def exec_module(self, module):
         self.original.exec_module(module)
+        if module.__name__ == DRAFTER:
+            return _wrap_drafter(module)
         cls = module.ErgoEngine
         ctor = cls.__init__
 
@@ -66,7 +98,7 @@ class _Loader(importlib.abc.Loader):
 
 class _Finder(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
-        if fullname != "merlin.serving.ergo.neuron.engine.model":
+        if fullname not in (ENGINE, DRAFTER):
             return None
         spec = importlib.machinery.PathFinder.find_spec(fullname, path, target)
         if spec and spec.loader:
@@ -84,3 +116,4 @@ if os.path.isdir("/vibesys/cache"):
 
 if os.environ.get("ERGO_CONSTRUCTOR_AUDIT"):
     sys.meta_path.insert(0, _Finder())
+    sys.addaudithook(_opened)

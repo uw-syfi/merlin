@@ -14,6 +14,7 @@ usage + cached_tokens, cache_salt) with no model:
   any other prompt answers deterministic tokens derived from its own token ids;
 - a block-level prefix cache (128-token pages, chained hashes over salt + tokens, LRU) models reuse: TTFT = base +
   uncached tokens x --prefill-us, then one token per --tpot-ms; cached_tokens reports the hit;
+- /state's speculation counters account every reply as verify steps of 3 and 6 drafts, in the mode the evaluator asks;
 - with ERGO_CONSTRUCTOR_AUDIT set it writes the constructor-audit rows of a 64-rank service (one ErgoEngine per logical
   core 0..63), so the evaluator's engine audit runs on it unchanged.
 
@@ -85,6 +86,9 @@ MUTANTS = {
     "chips_15": "constructs only 60 engines (cores 0-59) but declares 16 chips",
     "ref_ops": "its engines are built over the CPU reference ops (merlin.serving.ergo.reference)",
     "shared_core": "two engines on core 0, none on core 63",
+    "no_spec": "/state has no speculation counters",
+    "forced_in_check": "forces the golden acceptance length although the check asks for real acceptance",
+    "drafter_4k": "its drafter attends to 4,096 tokens instead of 32,768",
     "stale_pad": "the padding rows of a cold prompt's last chunk read what earlier, longer requests left there: a vault "
                  "question is answered from those rows, and an oracle token flips where its margin is < 8.0",
     "stale_pad_batch": "stale_pad only while at least 3 requests are in flight (one request at a time is exact)",
@@ -134,7 +138,35 @@ class Standin:
         self.last_passkey = None
         self.inflight = 0
         self.arena = []         # position -> the token the last request that long left there (never cleared)
+        self.accept = os.environ.get("ERGO_DSPARK_ACCEPT", "real")
+        self.table = json.loads(os.environ.get("ERGO_DSPARK_AL_TABLE", "{}"))
+        self.spec = {n: dict(verify_steps=0, accepted_tokens=0, committed_tokens=0) for n in (3, 6)}
         self.words = self.tok.ids(" the cache stream token window batch queue frame value index record")
+
+    def count_spec(self, left):
+        """Account a reply of `left` tokens as verify steps: blocks of 6 and 3 drafts in turn, forced to the table or
+        with a made-up real acceptance; the last tokens, too few for a block, are plain steps."""
+        k = 0
+        while left > 3:
+            n = 6 if k % 3 == 0 and left > 6 else 3
+            d = self.spec[n]
+            d["verify_steps"] += 1
+            if self.accept == "synthetic":
+                a = round(self.table[str(n)] * d["verify_steps"]) - d["accepted_tokens"] - d["verify_steps"]
+                a = min(max(a, 0), n)
+            else:
+                a = (0, 3, 2, 3)[k % 4]
+            d["accepted_tokens"] += a
+            d["committed_tokens"] += a + 1
+            left -= a + 1
+            k += 1
+
+    def spec_state(self):
+        by = {str(n): dict(d) for n, d in self.spec.items() if d["verify_steps"]}
+        return dict(accept_mode="synthetic" if self.a.mutant == "forced_in_check" else self.accept, by_draft_tokens=by,
+                    drafted_tokens=sum(int(n) * d["verify_steps"] for n, d in by.items()),
+                    **{c: sum(d[c] for d in by.values()) for c in ("verify_steps", "accepted_tokens",
+                                                                   "committed_tokens")})
 
     def oracle_by_name(self, name):
         return next((r for r in self.oracle.values() if r["_name"] == name), None)
@@ -323,6 +355,8 @@ def write_audit(a):
     mod, cls = ("merlin.serving.ergo.reference.model", "RefOps") if a.mutant == "ref_ops" else ("standin", "StandinOps")
     with open(path, "a") as f:
         for core in cores:
+            f.write(json.dumps(dict(type="drafter", visible_cores=str(core), cls="Drafter", draft_tokens=6,
+                                    window=4096 if a.mutant == "drafter_4k" else 32768)) + "\n")
             f.write(json.dumps(dict(type="constructed", visible_cores=str(core), ops_class=cls, ops_module=mod,
                                     layout=dict(name="standin"), module="standin", pid=os.getpid(),
                                     unix=time.time())) + "\n")
@@ -348,7 +382,8 @@ def make_app(s: Standin):
             layout=dict(name="standin"), replicas=1, prefix_cache=True, standin=True))
 
     async def state(_):
-        return web.json_response({"active_requests": s.active, "cache_blocks": len(s.blocks)})
+        return web.json_response(dict(active_requests=s.active, cache_blocks=len(s.blocks),
+                                      **({} if a.mutant == "no_spec" else {"spec": s.spec_state()})))
 
     async def models(_):
         return web.json_response({"object": "list", "data": [{"id": MODEL, "object": "model",
@@ -410,6 +445,7 @@ def make_app(s: Standin):
         if a.mutant == "temp_sampled" and temp is None and len(out) > 4:
             out = out[:4] + s.pseudo(ids + [int(time.time_ns() % 1000)], len(out) - 4, salt=2)
         s.active += 1
+        s.count_spec(len(out))
         try:
             resp = web.StreamResponse(headers={"Content-Type": "text/event-stream", "Cache-Control": "no-cache"})
             await resp.prepare(request)

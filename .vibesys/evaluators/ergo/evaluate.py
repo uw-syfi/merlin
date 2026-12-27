@@ -39,24 +39,29 @@ import uuid
 
 from provenance import identity
 from hardware_lock import hardware_lease
+import acceptance
 import agentx_bench
 import checks
 import contract as contracts
 import device_gate
 import hostwatch
+import precision
 import scope
 import weights
 
 HERE = Path(__file__).resolve().parent
 ROOT = Path.cwd()
 MODEL = contracts.MODEL
-EVALUATOR_VERSION = "ergo-1"
+EVALUATOR_VERSION = "ergo-2"
 REPORTED = {"median_intvty": ("max", "tok/s/user"), "e2e_intvty_p75": ("max", "tok/s/user"),
             "e2e_intvty_p90": ("max", "tok/s/user"), "median_ttft_ms": ("min", "ms"), "p90_ttft_ms": ("min", "ms"),
             "output_tput_per_chip": ("max", "tok/s/chip"), "request_count": ("max", "requests"),
             "mtok_per_usd": ("max", "Mtok/USD"), "on_frontier_vs_h200": ("max", "flag"),
             "on_frontier_vs_h100": ("max", "flag"), "tolerated_tiny_no_content_errors": ("min", "requests"),
-            "subagent_requests": ("max", "requests"), "p90_intvty_main_agent": ("max", "tok/s/user")}
+            "subagent_requests": ("max", "requests"), "p90_intvty_main_agent": ("max", "tok/s/user"),
+            "acceptance_length": ("max", "tokens/step"), "golden_acceptance_length": ("max", "tokens/step"),
+            **{f"verify_share_draft{n}": ("max", "share") for n in range(1, 9)}}
+STATE_LAG_S = 3         # the service refreshes /state's counters about once a second
 CORES_PER_CHIP = 4      # LNC2: 4 logical NeuronCores per Trainium2 chip; 64 logical cores = 16 chips
 # Settings a job's shell must not hand to the service: profile overrides (the committed profile is what is measured) and
 # the Neuron profiling switches (DGE notifications leak ~2.4 GiB of device memory per core until a driver reset).
@@ -151,6 +156,16 @@ def audit_engines(constructed, cfg, contract):
                 layouts=len(layouts))
 
 
+def audit_drafters(rows, engines):
+    """Every engine's core built a DSPARK drafter, each with the attention window it was trained with."""
+    rows = [r for r in rows if r.get("type") == "drafter"]
+    bad = sorted({str(r.get("window")) for r in rows if r.get("window") != contracts.DRAFT_WINDOW})
+    require(not bad, f"the drafter must attend to its own {contracts.DRAFT_WINDOW}-token window, built with {bad}")
+    cores = {str(r.get("visible_cores")) for r in rows}
+    require(cores == {str(c) for c in engines["cores"]}, f"{len(cores)} of {engines['engines']} cores built a drafter")
+    return dict(drafters=len(rows), window=contracts.DRAFT_WINDOW)
+
+
 def wait_ready(process, base, dest, timeout):
     started = time.monotonic()
     while time.monotonic() < started + timeout:
@@ -202,15 +217,16 @@ def free_port():
         return probe.getsockname()[1]
 
 
-def service_env(audit, port):
+def service_env(audit, port, accept):
     """The service's environment: the job's, without DROPPED_ENV, plus the pinned checkpoint and drafter paths, the
-    constructor audit, and a loopback NEURON_RT_ROOT_COMM_ID (every load of a collective-bearing NEFF needs one)."""
+    constructor audit, the accept mode (acceptance.py), and a loopback NEURON_RT_ROOT_COMM_ID (every load of a
+    collective-bearing NEFF needs one)."""
     ckpt = str(weights.checkpoint_dir())
     env = {k: v for k, v in os.environ.items() if not DROPPED_ENV.match(k)}
     env.update(ERGO_CHECKPOINT=ckpt, ERGO_MODEL_DIR=ckpt, ERGO_META_DIR=ckpt,
                ERGO_DSPARK_DIR=str(weights.drafter_dirs()[0]), ERGO_CONSTRUCTOR_AUDIT=str(audit),
                PYTHONPATH=str(HERE / "instrumentation") + os.pathsep + str(ROOT),
-               NEURON_RT_ROOT_COMM_ID=f"127.0.0.1:{port}")
+               NEURON_RT_ROOT_COMM_ID=f"127.0.0.1:{port}", **acceptance.launch_env(accept, contracts.GOLDEN_AL))
     return env
 
 
@@ -220,7 +236,7 @@ def tokenizer():
 
 
 @contextlib.contextmanager
-def service(contract, dest):
+def service(contract, dest, accept):
     """One fresh launch of the committed service with every audit around it."""
     dest.mkdir(parents=True, exist_ok=True)
     svc = contract["service"]
@@ -229,7 +245,7 @@ def service(contract, dest):
     command = [sys.executable, "-m", "merlin.serving.ergo.service", "--profile", svc["profile"], "--host", "127.0.0.1",
                "--port", str(port), "--log-dir", str(dest), "--meta-dir", str(weights.checkpoint_dir())]
     audit = dest / "constructor_audit.jsonl"
-    env = service_env(audit, comm)
+    env = service_env(audit, comm, accept)
     write(dest / "launch.json", dict(command=command, cwd=str(ROOT), started_unix=time.time(),
                                      env={k: v for k, v in env.items() if k.startswith(("ERGO_", "NEURON_"))},
                                      core_limit=resource.getrlimit(resource.RLIMIT_CORE)))
@@ -247,7 +263,9 @@ def service(contract, dest):
             ids = [m.get("id") for m in json_get(base + "/v1/models").get("data", [])]
             require(MODEL in ids, f"/v1/models must list {MODEL}")
             constructed = [json.loads(line) for line in audit.read_text().splitlines()] if audit.is_file() else []
-            write(dest / "chip_audit.json", audit_engines(constructed, cfg, contract))
+            engines = audit_engines(constructed, cfg, contract)
+            write(dest / "chip_audit.json", dict(engines, drafter=audit_drafters(constructed, engines),
+                                                 weight_layouts=weights.check_layouts(constructed)))
             files.check()
             yield base
             files.check()
@@ -263,7 +281,7 @@ def service(contract, dest):
 
 
 @contextlib.contextmanager
-def standin_service(contract, dest, mutant=None, concurrency=None):
+def standin_service(contract, dest, mutant=None, concurrency=None, accept="real"):
     """TEST ONLY: standin.py (no engine); same readiness / config / engine audit / shutdown handling (the
     stand-in writes the audit rows a 64-rank service would write); no device."""
     dest.mkdir(parents=True, exist_ok=True)
@@ -280,14 +298,16 @@ def standin_service(contract, dest, mutant=None, concurrency=None):
     audit = dest / "constructor_audit.jsonl"
     with (dest / "service.log").open("w") as log:
         process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
-                                   env=dict(os.environ, ERGO_CONSTRUCTOR_AUDIT=str(audit)))
+                                   env=dict(os.environ, ERGO_CONSTRUCTOR_AUDIT=str(audit),
+                                            **acceptance.launch_env(accept, contracts.GOLDEN_AL)))
         try:
             wait_ready(process, base, dest, 900)
             cfg = json_get(base + "/config")
             write(dest / "config.json", cfg)
             check_config(cfg, contract["service"])
             constructed = [json.loads(line) for line in audit.read_text().splitlines()] if audit.is_file() else []
-            write(dest / "chip_audit.json", audit_engines(constructed, cfg, contract))
+            engines = audit_engines(constructed, cfg, contract)
+            write(dest / "chip_audit.json", dict(engines, drafter=audit_drafters(constructed, engines)))
             yield base
         finally:
             stop(process, dest)
@@ -310,12 +330,15 @@ def load_refs():
 def check_probes(base, d, contract, groups=None):
     refs, long_refs = load_refs()
     cfg = json.loads((d / "config.json").read_text())
+    state0 = spec_state(base)
     out = checks.run_all(base, d, refs, long_refs, cfg, MODEL, tokenizer(), contract["padded"], groups)
     deadline = time.monotonic() + 30
     while time.monotonic() < deadline and json_get(base + "/state").get("active_requests"):
         time.sleep(0.5)
     require(json_get(base + "/state").get("active_requests") == 0, "requests still active after all checks")
+    time.sleep(STATE_LAG_S)
     out["final_state"] = json_get(base + "/state")
+    out["acceptance"] = acceptance.delta(state0, out["final_state"], "real")     # the engine's own, exact greedy
     out["long_records"] = sorted(long_refs)
     out["passed"] = True
     return out
@@ -323,12 +346,32 @@ def check_probes(base, d, contract, groups=None):
 
 def check_stage(contract, dest):
     d = dest / "check"
-    with service(contract, d) as base:
+    with service(contract, d, "real") as base:
         out = check_probes(base, d, contract)
         out["chip_audit"] = json.loads((d / "chip_audit.json").read_text())
     for name in ("model_files_summary", "host_memory"):
         out[name] = json.loads((d / f"{name}.json").read_text())
     return out
+
+
+def spec_state(base, timeout=60):
+    """/state once the service has reported its speculation counters (they arrive about once a second)."""
+    end = time.monotonic() + timeout
+    while True:
+        state = json_get(base + "/state")
+        if state.get("spec") or time.monotonic() > end:
+            return state
+        time.sleep(0.5)
+
+
+def apply_acceptance(metrics, proof):
+    """Records the acceptance proof; without it the run is not valid."""
+    metrics["acceptance"] = proof
+    metrics["valid"] = bool(metrics["valid"]) and proof["ok"]
+    metrics["acceptance_length"] = proof.get("acceptance_length", 0.0)
+    metrics["golden_acceptance_length"] = proof.get("golden_acceptance_length", 0.0)
+    for n, share in (proof.get("mix") or {}).items():
+        metrics[f"verify_share_draft{n}"] = share
 
 
 def measure_with(base, d, contract):
@@ -339,13 +382,14 @@ def measure_with(base, d, contract):
     conc = cfg.get("bench_concurrency")
     require(type(conc) is int and conc == m["concurrency"],
             f"/config bench_concurrency {conc!r} must be {m['concurrency']} (task.json concurrency)")
+    state0 = spec_state(base)
     metrics = agentx_bench.run(base, m, MODEL, str(weights.checkpoint_dir()), d, m["timeout_seconds"], chips)
     metrics["chip_audit"] = chip_audit
     metrics["chips_used"] = chips
+    time.sleep(STATE_LAG_S)
     metrics["final_state"] = json_get(base + "/state")
-    metrics["spec_config"] = cfg.get("spec")                   # speculative decoding, reported (not scored)
-    metrics["spec_state"] = metrics["final_state"].get("spec")
-    metrics["golden_acceptance_length"] = contracts.GOLDEN_AL
+    apply_acceptance(metrics, acceptance.forced(state0, metrics["final_state"], contracts.GOLDEN_AL,
+                                                contracts.GOLDEN_AL_TOLERANCE))
     contracts.score(metrics, m)
     write(d / "metrics.json", metrics)
     return metrics
@@ -353,7 +397,7 @@ def measure_with(base, d, contract):
 
 def measure_stage(contract, dest):
     d = dest / "measure"
-    with service(contract, d) as base:
+    with service(contract, d, "synthetic") as base:
         out = measure_with(base, d, contract)
     for name in ("model_files_summary", "host_memory"):
         out[name] = json.loads((d / f"{name}.json").read_text())
@@ -387,7 +431,7 @@ def standin_check(contract, dest, which, groups=None):
 
 def standin_measure(contract, dest):
     d = dest / "measure"
-    with standin_service(contract, d) as base:
+    with standin_service(contract, d, accept="synthetic") as base:
         return measure_with(base, d, contract)
 
 
@@ -438,6 +482,7 @@ def run_stage(args, contract, task):
             result = standin_measure(contract, dest)
         else:
             sources = scope.audit(ROOT)
+            write(dest / "precision.json", precision.audit(ROOT))
             binding = identity(task, HERE, ROOT)
             write(dest / "provenance.json", dict(binding, stage=args.stage, scope=sources, started_unix=time.time()))
             result = (check_stage if args.stage == "check" else measure_stage)(contract, dest)

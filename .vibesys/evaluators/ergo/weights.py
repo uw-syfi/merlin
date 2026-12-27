@@ -6,11 +6,14 @@ The operator mounts the Ergo model directory read-only (`ergo-model`, in jobs /v
 
 - `fp8-row-kn`: Amazon-FMR/Ergo @ 746d7568 with the routed experts converted MXFP4 -> FP8 E4M3 (per-output-channel
   power-of-two scales, input-major; 123 of 126 expert tensors bit-exact, the rest within 3.2e-7 relative Frobenius,
-  provenance in its fp8_manifest.json), every other tensor copied bit for bit. This is the checkpoint both tasks serve.
-- `derived`: per-rank re-layouts of that checkpoint which the committed profiles load: `shard-pool` with
-  `shards-v1-c1` (C1) and `shards-v1-c32`, and `shards-v1-c32-e4m1` (C32: the same expert bytes packed to 6 bits,
-  E4M1). The packing keeps every expert weight except 141,667 of them (layers 5, 59, 61, 62), all FP8 subnormals (at
-  most 6 x 2^-9 on a per-channel grid that reaches 192), which round to the nearest E4M1 value.
+  provenance in its fp8_manifest.json), every other tensor copied bit for bit. The service reads its globals and metadata here, and its experts from `derived`.
+- `derived`: per-rank re-layouts of that checkpoint, in which every weight of all 16,128 routed experts equals its native
+  MXFP4 value: `shards-v1-c32-exact` (FP8 E4M3) and `shards-v1-c32-e4m1-exact` (the same values in 6 bits), both with
+  their other tensors in `shard-pool`. The task author compared every weight with the native checkpoint, with a decoder
+  that shares no code with the converter.
+- The earlier layouts are not pinned, because each rounds some weights: `shards-v1-c1` and `shards-v1-c32` keep the
+  three rounded FP8 tensors of the checkpoint, `shards-v1-c32-e4m1` rounded more when it was packed. 58 of the 64 rank
+  files of `shards-v1-c32-e4m1` are exact, and `shards-v1-c32-e4m1-exact` links to them; the pin holds the links.
 - `drafters`: `dspark` = Amazon-FMR/Ergo-dspark, checked against its own SHA256SUMS. The service gets its path in
   ERGO_DSPARK_DIR.
 
@@ -22,7 +25,9 @@ the checkpoint files) and a spot hash: the sha256 of SPOT_CHUNKS chunks of SPOT_
 launch `verify()` checks every file's size and spot hash (seconds, ~5 GB read) and the manifest's sha256; the mount is
 read-only, so nothing changes during the job. While the service runs, `ProcAudit` scans the memory maps and open files
 of every process in the service's session once a second; a model file outside the pinned set (the MXFP4 originals, other
-conversions, other shard directories) fails the stage.
+conversions, other shard directories) fails the stage. `shard-pool` still holds the rounded tensors, and a layout file
+decides whether they are used, so `check_layouts` also refuses every unpinned `shards.json` that a service process
+opened (recorded by instrumentation/sitecustomize.py, not sampled).
 
 `python weights.py --pin <sha256sum output>` writes the pin (task author, on the host).
 """
@@ -93,7 +98,7 @@ def verify(pin=None, mount=None):
         if hashlib.sha256(man.read_bytes()).hexdigest() != pin["manifest_sha256"]:
             bad.append("fp8_manifest.json: sha256 differs from the pin")
     require(not bad, "the pinned Ergo weights do not verify: " + "; ".join(bad[:8]))
-    return dict(files=len(pin["files"]), checkpoint=pin["checkpoint"], manifest_sha256=pin["manifest_sha256"],
+    return dict(files=len(allowed_paths(pin, root)), checkpoint=pin["checkpoint"], manifest_sha256=pin["manifest_sha256"],
                 seconds=round(time.monotonic() - t0, 1))
 
 
@@ -101,6 +106,15 @@ def allowed_paths(pin=None, mount=None):
     pin = pin or load_pin()
     root = Path(mount or MOUNT)
     return {os.path.realpath(root / rel) for rel in pin["files"]}
+
+
+def check_layouts(rows, pin=None, mount=None):
+    """`rows` of the constructor audit: every weight layout of the mount that a service process opened is pinned."""
+    allowed, prefixes = allowed_paths(pin, mount), watched_prefixes(mount)
+    opened = sorted({r["path"] for r in rows if r.get("type") == "layout" and r["path"].startswith(prefixes)})
+    bad = [p for p in opened if p not in allowed]
+    require(not bad, f"the service loaded weight layouts that are not pinned ({PIN.name}): {bad[:6]}")
+    return opened
 
 
 def watched_prefixes(mount=None):

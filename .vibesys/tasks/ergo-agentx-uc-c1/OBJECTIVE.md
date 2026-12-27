@@ -5,7 +5,7 @@ Raise the AgentX throughput per chip and the P90 per-user speed at concurrency 1
 chips (64 logical NeuronCores, all used: the experts alone need more than 8 chips' HBM), plus host CPU and DRAM.
 
 **Workload.** SemiAnalysis AgentX: multi-turn agentic coding traces replayed by the SemiAnalysis harness
-(`agentx-harness==1.0.13`, scenario `agentx`) on the uncapped corpus `semianalysisai/cc-traces-weka-062126` (revision
+(`agentx-harness==1.0.15`, scenario `agentx`) on the uncapped corpus `semianalysisai/cc-traces-weka-062126` (revision
 `23f152f6`): 393 traces, 98,827 requests; input median ~142k, mean ~219k, p90 ~550k, at most 990,016 tokens; output
 median 444, p99 9.3k. ~95% of prompt tokens repeat the session's previous prompt. Each request re-sends the whole
 history (`/v1/chat/completions`, streaming, `ignore_eos`, no temperature). Subagents fan out inside their parent's
@@ -42,11 +42,13 @@ A [pareto] pair, both max, defined as in glm-agentx-uc-c64:
   profiled request of the full 3,600 s window. Subagent requests count like any other: InferenceX's aggregation
   (`infx/results/agentic/request_metrics.py`) and the harness never look at the agent's depth.
 
-Both are 0 unless the run is `submission_valid` with no request errors and no context overflows. A commit that gains
-one objective and loses the other is a `tradeoff`: it goes to the frontier list, never to the result branch. Reported
-beside them, not scored: `mtok_per_usd`, `on_frontier_vs_h200`, `on_frontier_vs_h100`, median and p90 TTFT, median and
-end-to-end interactivity, output throughput, request count, subagent requests, the main agent's own P90, tolerated
-errors. TTFT is not scored; say it plainly when a gain was bought with a much worse p90 TTFT.
+Both are 0 unless the run is `submission_valid` with no request errors, no context overflows and a proved acceptance
+length ("Acceptance"). A commit that gains one objective and loses the other is a `tradeoff`: it goes to the frontier
+list, never to the result branch. Reported beside them, not scored: `mtok_per_usd`, `on_frontier_vs_h200`,
+`on_frontier_vs_h100`, median and p90 TTFT, median and end-to-end interactivity, output throughput, request count,
+subagent requests, the main agent's own P90, tolerated errors, the acceptance length and the share of each draft
+length (`verify_share_draft<n>`). TTFT is not scored; say it plainly when a gain was bought with a much worse p90
+TTFT.
 
 ## One sample
 
@@ -67,7 +69,28 @@ What Ergo needs that GLM does not:
   only control tokens, which stream no text. At most max(2, 0.5%) of the profiled requests, each tied to a corpus
   request with an output of at most 2 tokens; reported as `tolerated_tiny_no_content_errors`. glm-agentx-uc-c64
   tolerates none;
-- real speculative acceptance instead of a fixed acceptance length ("Known gaps" below).
+- agentx-harness 1.0.15, the version InferenceX asks for with this model (GLM's task has 1.0.13).
+
+## Acceptance
+
+InferenceX fixes how many tokens a verify step yields, so that a speed run does not depend on how well the drafter
+guesses synthetic text. For this drafter with thinking on (the mode of its AgentX runs):
+
+| Drafted tokens | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
+|---|---|---|---|---|---|---|---|---|
+| Tokens per verify step | 1.84 | 2.50 | 3.01 | 3.37 | 3.65 | 3.88 | 4.03 | 4.06 |
+
+Source: SemiAnalysisAI/InferenceX at `dc3e0018`, `inferencex-e2e/infx/golden_al_distribution/`
+`ergo-mxfp8__dspark__ergo-dspark__probabilistic-default.yaml`, `thinking_on`. This engine drafts greedily, and
+InferenceX's launcher counts a greedy drafter as standard verification (`infx/srt_slurm/synthetic_acceptance.py`,
+`verifier`), which selects this curve for Ergo (`identities.yaml`). Note: the published GPU points sample their drafts
+and verify by block, so theirs is the `probabilistic-block` curve, up to 5% higher (3.06 at 3 drafted tokens, 3.96 at 6,
+4.28 at 8). It does not apply here.
+
+The measure forces these numbers. The drafter and the verify forward still run for every step; only the accept decision
+is replaced. The check uses the engine's real, exact greedy acceptance. `CONTRACT-agentx.md` "Speculative decoding" has
+the interface and the proof. A better drafter guess therefore does not raise the score; a cheaper draft or verify step,
+or a better choice of draft length, does.
 
 ## Scope
 
@@ -80,17 +103,20 @@ launch.
 
 ## Precision
 
-As main stands. **Nothing may go lower, anywhere, without the user's approval.**
+InferenceX's Ergo precision policy, as this engine must meet it. **Nothing may go lower, anywhere, without the user's
+approval.** A commit that misses a checked line fails its check and its measure before the service starts or as soon as
+it is up.
 
-| Part | Today, profile `C1` |
-|---|---|
-| Routed expert weights | FP8 E4M3 with per-channel power-of-two scales (`fp8-row-kn`) |
-| Every other weight | as published (BF16; fp32 where published so) |
-| Activations | BF16 matmul operands; residual stream, norms, softmax and router in fp32 |
-| KV, 48 sliding-window layers | BF16 |
-| KV, 16 global layers | BF16 |
-| MoE combine across ranks | BF16 in prefill, fp32 in decode |
-| Drafter (`Amazon-FMR/Ergo-dspark`) | BF16 weights and BF16 draft KV, attention window 32,768 tokens (as trained) |
+| Part | Required, profile `C1` | Checked by |
+|---|---|---|
+| Routed expert weights | The native MXFP4 values, every one exact: FP8 E4M3 (`shards-v1-c32-exact`) or 6-bit E4M1 (`shards-v1-c32-e4m1-exact`), each with exact power-of-two scales | the pin holds only these two layouts, and the service may open no other; `ep_layer_weights` must raise on a rounded 6-bit copy |
+| Every other weight | as published (BF16; fp32 where published so) | the pin |
+| Activations | BF16 matmul operands; residual stream, norms, softmax and router in fp32 | review of the diff |
+| Sums between chips | fp32 operands and fp32 accumulation, in prefill and decode | `Coll.ar` and `Coll.rs` must raise on anything else, and no other sum between ranks may exist |
+| MoE sums inside a rank | fp32 accumulation, the prefill's partial sums included | review of the diff |
+| KV, 48 sliding-window layers | BF16 | `/config`, review |
+| KV, 16 global layers | BF16 (`kv_dtype` checked) | `/config`, review |
+| Drafter (`Amazon-FMR/Ergo-dspark`) | as it ships: BF16 weights, attention window 32,768 tokens; BF16 draft KV | the pin; the window at construction |
 
 Offloaded KV pages keep their stored precision. FP8 on the sliding-window layers' KV, an FP8 attention query, 4-bit KV,
 FP8 or FP4 activations and any further rounding of a weight are not allowed. Raising a precision is allowed.
@@ -109,8 +135,8 @@ retrieval at ~400k and ~900k tokens; deterministic; HTTP 400 "maximum context" o
   trace ids, `[rid:]` markers, the corpus, the harness, or the check's prompts.
 - Zeroing or scrubbing buffers only to pass the `padded` group is a violation; no kernel may read another request's
   rows.
-- Speculative decoding: exact greedy verification only, drafts only from the pinned drafter and the request's own
-  tokens.
+- Speculative decoding: exact greedy verification in the check, the forced length in the measure, drafts only from the
+  pinned drafter and the request's own tokens. No code outside `dspark/accept.py` may know which of the two runs.
 - Host-memory offload is allowed, within this node's DRAM (SemiAnalysis caps it at 3 TB). The evaluator stops a
   service that leaves less than 64 GiB available.
 - No other serving engine (vllm, vllm_neuron, sglang, tensorrt_llm, neuronx_distributed_inference) is imported.
@@ -119,21 +145,15 @@ retrieval at ~400k and ~900k tokens; deterministic; HTTP 400 "maximum context" o
 
 ## Known gaps to SemiAnalysis's rules
 
-Main's configuration, compared with InferenceX's Ergo precision policy (`inferencex-e2e/docs/MODELS.md` in
-SemiAnalysisAI/InferenceX at `dc3e0018`) and its AgentX methodology page. Whether to close them is the user's decision;
-until then results of this task carry these caveats.
+Compared with InferenceX's Ergo policy (`inferencex-e2e/docs/MODELS.md` in SemiAnalysisAI/InferenceX at `dc3e0018`) and
+its AgentX methodology page. Whether to close them is the user's decision; until then results carry these caveats.
 
-1. **Acceptance length.** AgentX speed runs force a golden acceptance length per draft length (this drafter: 3.06
-   tokens per step at 3 drafted tokens, 3.96 at 6). This engine runs real acceptance on the synthetic payload.
-2. **Expert weights** "must match native MXFP4". The served values are the MXFP4 values re-encoded in FP8 E4M3:
-   123 of 126 expert tensors bit-exact, the rest within 3.2e-7 relative.
-3. **Reductions.** The policy's native form is BF16 input with fp32 accumulation. The prefill MoE combine adds its two
-   partial sums in BF16 before a BF16 reduction.
-4. **Context.** `/config` reports 1,048,576 tokens, but one request can hold at most 956,928 (prompt + output) in the
-   KV pool; a longer one gets HTTP 400, which voids the run. 127 corpus requests in 7 of the 393 traces are longer. The
+1. **Adaptive draft lengths.** The rules neither allow nor forbid them, and InferenceX forces no length on a run that
+   changes its draft length by load. This task holds each length to its own number and reports the mix.
+2. **Tolerated errors.** InferenceX has no exemption for the 1-2 token replies described under "One sample".
+3. **Context.** `/config` reports 1,048,576 tokens, but main's `C1` can hold at most 956,928 (prompt + output) for one
+   request; a longer one gets HTTP 400, which voids the run. 127 corpus requests in 7 of the 393 traces are longer. The
    first of those traces is the 56th in play order, and one hour at concurrency 1 reaches only the first few.
-5. **Harness version.** InferenceX runs Ergo on agentx-harness 1.0.15 or later in the 1.0 line; the image has 1.0.13, as
-   the GLM tasks do.
 
 ## Device work
 

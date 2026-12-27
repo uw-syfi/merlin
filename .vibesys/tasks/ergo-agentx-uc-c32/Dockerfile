@@ -1,7 +1,7 @@
-# Ergo AgentX task image: the instructions of .vibesys/tasks/ergo-bringup/Dockerfile, unchanged (same image, same
-# persistent Neuron compile cache). The pinned Neuron SDK 2.33 TorchNeuron DLC, plus
+# Ergo AgentX task image: the instructions of .vibesys/tasks/ergo-bringup/Dockerfile with a newer harness, so an
+# image, and a persistent Neuron compile cache, of its own (both Ergo AgentX tasks share them). The pinned Neuron SDK 2.33 TorchNeuron DLC, plus
 #   - nki-library at its 2.33 tag (importable as `nkilib`),
-#   - the SemiAnalysis AgentX harness (agentx-harness 1.0.13) in its own uv venv with its uncapped trace corpus baked in,
+#   - the SemiAnalysis AgentX harness (agentx-harness 1.0.15) in its own uv venv with its uncapped trace corpus baked in,
 #     so jobs run the harness offline.
 # The operator mounts the Ergo model directory (mount name `ergo-model`) read-only at /vibesys/mounts/ergo-model, linked
 # here to /scratch/models/ergo; the per-image persistent cache /vibesys/cache holds the Neuron compile cache.
@@ -37,16 +37,17 @@ ENV NEURON_LIBTORCH_CACHE_ROOT=/cache/libtorch \
     ERGO_META_DIR=/scratch/models/ergo/meta \
     HF_HUB_OFFLINE=1 \
     OMP_NUM_THREADS=4
-# AgentX harness: the PyPI wheel, checked against its published sha256; dependencies resolved as of 2026-11-26.
-ADD https://files.pythonhosted.org/packages/85/15/58efc18695be79ca3d33ae1d3a8ca60d5be1a47c589c7cf39d21a17f6ed9/agentx_harness-1.0.13-py3-none-any.whl /tmp/agentx_harness-1.0.13-py3-none-any.whl
+# AgentX harness: the PyPI wheel, checked against its published sha256; dependencies resolved as of 2026-12-22, with
+# pyarrow below 27, which cannot read the traces (InferenceX pins the same).
+ADD https://files.pythonhosted.org/packages/1a/32/209446c3094e78d47f34a4b05eb6f7dce6da8a4d4d61217a1c028313ca97/agentx_harness-1.0.15-py3-none-any.whl /tmp/agentx_harness-1.0.15-py3-none-any.whl
 RUN set -eux; \
-    echo "221707d8ac0f69f4b3aa19fa11912b695aabe1cd3e77a6f81fe8335b74218c01  /tmp/agentx_harness-1.0.13-py3-none-any.whl" | sha256sum -c -; \
+    echo "73238c2a28b9fa2013aec229dd626011a1c33c2d6a634c61ae62b91c3773f2af  /tmp/agentx_harness-1.0.15-py3-none-any.whl" | sha256sum -c -; \
     python -m pip install --no-cache-dir --target /opt/uv uv==0.13.7; \
     export UV_PYTHON_INSTALL_DIR=/opt/uv-python UV_NO_CACHE=1; \
     /opt/uv/bin/uv venv --python 3.12 /opt/agentx/venv; \
-    /opt/uv/bin/uv pip install --python /opt/agentx/venv/bin/python --exclude-newer 2026-11-26T00:00:00Z \
-      /tmp/agentx_harness-1.0.13-py3-none-any.whl; \
-    rm /tmp/agentx_harness-1.0.13-py3-none-any.whl; \
+    /opt/uv/bin/uv pip install --python /opt/agentx/venv/bin/python --exclude-newer 2026-12-22T00:00:00Z \
+      /tmp/agentx_harness-1.0.15-py3-none-any.whl 'pyarrow<27'; \
+    rm /tmp/agentx_harness-1.0.15-py3-none-any.whl; \
     /opt/agentx/venv/bin/agentx --version; \
     /opt/uv/bin/uv pip freeze --python /opt/agentx/venv/bin/python > /opt/agentx/requirements.lock; \
     chmod -R a+rX /opt/agentx /opt/uv-python

@@ -1,19 +1,21 @@
 {
  "evaluator": ".vibesys/evaluators/ergo",
  "files": {
-  "CONTRACT-agentx.md": "d1a1ab2c5a9419bb3fdfd52d3f99ab305eea2e0d5b66d719e2d3c2fd2c33c9ab",
-  "agentx_bench.py": "890d4b1e2afef61564111ae5a6dd27665377322942801bdf64d1d9c4edb38e18",
+  "CONTRACT-agentx.md": "d1add67da55a7154d772a041f4dcf5085bf5cee4d0651149717f4405f6444b9f",
+  "acceptance.py": "37f32d4ac181e7f8e3fb68ff9a153dd2b8ce1076e8c4f77e16df66bc6d67d2ac",
+  "agentx_bench.py": "744c701e5001dcde365e4d6bf1a8bd2839d706b1bfa22e8aeef5d60b22251326",
   "answers.py": "bc05fabb4c69a593c0758238d7d1fa60774ea4aec156eb7dcf8cafa3d9151b65",
   "checks.py": "c7b57d3551c4af3026071b06444984c51334b37f1d83aa1ac32c346cbb20e609",
-  "contract.py": "e3a37624c43f591685db16ffc8c4e9ba381d5eaeeda9c4385f31f585caa04bb0",
+  "contract.py": "5197af61b7c52a0d348d975e72bb938dc28ec1685bae681003858f51c3a31bf6",
   "device_gate.py": "9b47d67f023fe647f48e36d5a4fef578d853a386216ea9b3d8df5ee0f86027e2",
   "ergo_tok.py": "f052f8558901418512d1a2483571498bc352bce688b1da0eb76b3c7722952afb",
-  "evaluate.py": "7b1e8c6b2629d0508065543a76aee184b42a55ef8b65918e26f8a23e0a4aeb35",
+  "evaluate.py": "599348d7150b90c58883a1a7504c4f3d2ef9c09cdb2dfcd5ce80b43fc4749f7f",
   "hardware_lock.py": "30c94a300243cc6913b648cfe2868aebd4e71e093a4b25e4e4a70a66515ce921",
   "hostwatch.py": "750c498844648d8f2b63460fa647e7d84fd90b9d58d64343cc76bc5f960b8f22",
-  "instrumentation/sitecustomize.py": "78ae84fc40b215061deabefab4444ec5442ff0b399ea1bcc50da1228170c89c8",
+  "instrumentation/sitecustomize.py": "c20bbcfd5e82b269ec6529424323071488a588584dda42646ce9a91072eb1378",
   "lock.py": "1da00b7e0438b03580619a15023bae0bba96a4eeb82fd94dc73520b693b89ac9",
   "padded.py": "5ed3b08aebbdfc9183c67a012fc77691bb2d09c1e61136fb4ea8afb7767d53c4",
+  "precision.py": "3ef1c84261fd590434ca8432b9ee1e68cf40dc539f146465c71efab096b98dc9",
   "provenance.py": "0c7e90f94496c6c98553e9fdbb2c037938dda8e463ecec25fbacd305d214c946",
   "reference/answer_hashes.json": "7bd8310944428a104209c056d2c7c7fe905811eb30083bdcae82c3ef71c62fa3",
   "reference/bf16_flips.json": "9bd1a62efa32438eb26d282b18965c5de59f21defd83084f148bda7080c6b052",
@@ -28,10 +30,10 @@
   "reference/oracle/france.json": "57413a3595618ef8e69806e0ce2b5db52b3f37090924fac9506c4cce21c196e9",
   "reference/oracle/reason_train.json": "4938e4731a67d3f2e2bf07c51b90fb818c1373cc83f9dca29c12e95da5cef897",
   "reference/oracle_hashes.json": "eb5b403e235b87fe4ce7d40c5d023de6ff2b81e9ad7cd8d14276c3ee3e369081",
-  "reference/weights_pin.json": "2c00bde28a1072fba2fb527381e1577574cc9b5cd4a2987a4390d3a015fd7c79",
-  "scope.py": "cf7bb629d74b7255dcf61e96d1a4145b52a2df3031966f5d0a9b160e7ae9d50d",
-  "selftest.py": "968e786cc25c1c32c0b7706aca8c4704945e03c69befa51170c1dfd3f4ad68c4",
-  "standin.py": "74193f4737c81057256d026cbcb9b340acc0ed8e2056e2d3372ebac8661cd0b1",
-  "weights.py": "91142c6d0b560854caa268b14e98027581ec61b0ce1e82109b2dd5359f54b0f9"
+  "reference/weights_pin.json": "e33487b0ab9ede4452487598456548786b4f71370e586c482f7545aa548fe4fd",
+  "scope.py": "96803cffac423df502533026314dda7fc1df0c8513652d98ee48f218435fd612",
+  "selftest.py": "92582d2b325d2e15559fd0a99feb4fcd45785b57652fa1bff916e9899eb63aaa",
+  "standin.py": "79c6af9fbb5375da2a68d3d2d5f92ed4ded8ce7b0608bc604315e88f01989b11",
+  "weights.py": "b7cdc10b1333bf3d3a63f567aab0eb74900f78fa7179a8239380923a3c900e0e"
  }
 }

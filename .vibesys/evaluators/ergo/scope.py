@@ -9,6 +9,8 @@ measure, over the service package `merlin/serving/ergo/` that `python -m merlin.
   nothing untracked (and not ignored) sits under `merlin/`;
 - no module of the package imports another serving engine (vllm, vllm_neuron, sglang, tensorrt_llm,
   neuronx_distributed_inference), statically or through importlib / __import__ with a literal name;
+- the forced-acceptance settings are named in one module only, `dspark/accept.py`: nothing else can tell a measure from a
+  check;
 - `audit()` returns a digest of the package's files (and of the two parent `__init__.py` it imports through); the
   evaluator takes it before and after a stage and fails the stage if it changed while it ran.
 """
@@ -24,6 +26,7 @@ PACKAGE = "merlin/serving/ergo/"
 TREE = "merlin/"
 REQUIRED = ("merlin/__init__.py", "merlin/serving/__init__.py", PACKAGE + "__init__.py",
             PACKAGE + "service/__main__.py", PACKAGE + "service/frontend.py", PACKAGE + "neuron/engine/model.py")
+ACCEPT_ENV, ACCEPT_MODULE = ("ERGO_DSPARK_ACCEPT", "ERGO_DSPARK_AL_TABLE"), PACKAGE + "dspark/accept.py"
 FORBIDDEN = ("vllm", "vllm_neuron", "sglang", "tensorrt_llm", "neuronx_distributed_inference")
 
 
@@ -77,6 +80,9 @@ def audit(root: Path) -> dict:
         if name.endswith(".py"):
             bad += [f"{name}:{line} {mod}" for line, mod in forbidden_imports((root / name).read_text(), name)]
     require(not bad, "another serving engine is imported in the package: " + ", ".join(bad[:10]))
+    leaks = [n for n in package if n.endswith(".py") and n != ACCEPT_MODULE and "/tests/" not in n
+             and any(v in (root / n).read_text() for v in ACCEPT_ENV)]
+    require(not leaks, f"only {ACCEPT_MODULE} may read the accept mode, also named in: " + ", ".join(leaks[:10]))
     imported = sorted(set(package) | {"merlin/__init__.py", "merlin/serving/__init__.py"})  # what the service imports
     rows = [(n, hashlib.sha256((root / n).read_bytes()).hexdigest()) for n in imported]
     return dict(package=PACKAGE, package_files=len(package), merlin_files=len(tree),

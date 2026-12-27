@@ -37,6 +37,7 @@ from pathlib import Path
 from aiohttp import web
 
 from merlin.serving.ergo.config import meta_dir
+from merlin.serving.ergo.dspark.accept import merge_state
 from merlin.serving.ergo.neuron.engine import layout as LY
 
 from . import settings as S
@@ -384,7 +385,9 @@ class Service:
                                                               "max_model_len": self.prof.max_context}]})
 
     async def h_state(self, request):
-        return web.json_response(dict(ready=self.ready, uptime_s=round(time.monotonic() - self.t0, 1),
+        spec = merge_state([r.stats.get("spec") for r in self.replicas])  # accept mode and counters (dspark/accept.py)
+        return web.json_response(dict(**({"spec": spec} if spec else {}),
+                                      ready=self.ready, uptime_s=round(time.monotonic() - self.t0, 1),
                                       active=len(self.reqs), active_requests=len(self.reqs),
                                       replicas=[dict(index=r.index, ready=r.ready, active=r.active, warm=r.warm,
                                                      **r.stats) for r in self.replicas]))
