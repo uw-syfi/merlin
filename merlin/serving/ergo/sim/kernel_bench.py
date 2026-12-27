@@ -170,6 +170,7 @@ def _bench_moe_prefill(backend: str, skew: str, tiny: bool, iters: int, seed: in
         device_ms = 0.0  # CPU reference timing is not Trainium device_ms.
         _ = time.perf_counter() - t0
     elif backend in ("sim", "birsim"):
+        import numpy as np
         import nki
         from merlin.serving.ergo.neuron.ops.moe_prefill_nki import moe_ep_prefill
 
