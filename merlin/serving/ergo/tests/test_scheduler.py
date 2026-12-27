@@ -404,6 +404,34 @@ def test_admit_age_bounds_starvation():
         assert b.seqs[0].rid == (1 if age else 2), (age, b.seqs[0].rid)
 
 
+@pytest.mark.parametrize("name", ["C32", "C32S4"])
+def test_admit_least_work_caps_the_wait(name):
+    """C32S4's admission: the request with the fewest uncached tokens goes first, not the deepest hit, and one that has
+    waited admit_age_s goes before every younger one, oldest first. C32 keeps the deepest hit first at any age."""
+    served = S.get(name)
+    prof = replace(S.PROFILES["STUB"], max_seqs=1, prefill_chunk=512, admit_hit_first=True,
+                   **{k: getattr(served, k) for k in ("admit_least_work", "admit_age_s", "admit_age_hits")})
+    sched, runner = mk(prof, groups=1)
+    clock = [0.0]
+    sched._clock = lambda: clock[0]
+    base, short, big = (prompts(1, seed=s, lo=n, hi=n + 1)[0] for s, n in ((21, 900), (22, 200), (23, 1200)))
+    sched.add(0, base, 2, True)
+    run(sched, runner)  # base's prompt is now cached
+    sched.add(1, big, 2, True)  # cold, the most work
+    clock[0] = 10.0
+    sched.add(2, base + big[:600], 2, True)  # a deep hit with 600 or more tokens to prefill
+    sched.add(3, short, 2, True)  # cold, the least work
+
+    def order():
+        sched._hit_order()  # what admit() sorts by, without admitting
+        return [r.rid for r in sched.waiting]
+
+    least = name == "C32S4"
+    assert order() == ([3, 2, 1] if least else [2, 1, 3])
+    clock[0] = 905.0  # request 1 has waited over 15 minutes, the others not
+    assert sched.schedule().seqs[0].rid == (1 if least else 2)
+
+
 def test_admit_age_keeps_hit_order():
     """admit_age_hits (default on, with admit_hit_first): when the cold and the cached request have both waited past
     admit_age_s, the cached one still goes first; off: the aged set is purely oldest first (j397's FIFO warm-up)."""
