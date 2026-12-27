@@ -5,6 +5,7 @@ import random
 import tempfile
 from pathlib import Path
 
+import acceptance
 import agentx_bench
 import answers
 import checks
@@ -12,6 +13,7 @@ import contract as contracts
 import evaluate
 import hostwatch
 import padded
+import precision
 import scope
 import weights
 from ergo_tok import ErgoTokenizer, split_ids, split_text
@@ -40,14 +42,18 @@ def main(contract, task, root):
     parse_selftest(m)
     isolation_selftest()
     env_selftest()
+    acceptance_selftest()
+    precision_selftest(contract)
     hostwatch_selftest()
     scope_selftest(root)
     pin = weights.load_pin()
     assert pin["checkpoint"] == "fp8-row-kn" and pin["manifest_files_verified"] == 191, pin["checkpoint"]
     assert pin["source"]["revision"] == contracts.REVISION
-    for d in ("shards-v1-c1", "shards-v1-c32-e4m1", "shard-pool"):       # what the committed C1 / C32 profiles load
+    for d in ("shards-v1-c1", "shards-v1-c32", "shard-pool"):       # what the C1 / C32 profiles may load
         assert d in pin["derived"] and any(r.startswith(d + "/") for r in pin["files"]), d
-    assert sum(r.startswith("shards-v1-c32-e4m1/e4m1/rank") for r in pin["files"]) == 64
+    open_ok = weights.allowed_paths(pin, "/m")
+    assert list(pin["refused"]) == ["shards-v1-c32-e4m1"] and "shards-v1-c32-e4m1" not in pin["derived"]
+    assert any("/shards-v1-c32/" in p for p in open_ok) and not any("e4m1" in p for p in open_ok), "rounded shards"
     for d in pin["drafters"]:     # each pinned drafter: every file pinned, its weights included
         rels = [r for r in pin["files"] if r.startswith(d + "/")]
         assert any(r.endswith(".safetensors") for r in rels) and d + "/config.json" in rels, (d, rels)
@@ -128,13 +134,78 @@ def env_selftest():
                NEURON_RT_DBG_RDH_DOUBLE_BUF="1", NEURON_RT_INSPECT_ENABLE="1", NEURON_RT_VISIBLE_CORES="0")
     os.environ.update(bad, NEURON_COMPILE_CACHE_URL="/cache/compile")
     try:
-        env = evaluate.service_env("/tmp/audit.jsonl", 12345)
+        env = evaluate.service_env("/tmp/audit.jsonl", 12345, "synthetic")
     finally:
         os.environ.clear()
         os.environ.update(old)
     assert not set(bad) & set(env) and env["NEURON_COMPILE_CACHE_URL"] == "/cache/compile", sorted(env)
     assert env["NEURON_RT_ROOT_COMM_ID"] == "127.0.0.1:12345" and env["ERGO_DSPARK_DIR"].endswith("/dspark"), env
+    assert env["ERGO_DSPARK_ACCEPT"] == "synthetic" and json.loads(env["ERGO_DSPARK_AL_TABLE"]) == contracts.GOLDEN_AL
     print("selftest: service environment OK")
+
+
+def spec_answer(mode, rows):
+    """A /state answer from {draft length: (verify steps, accepted, committed)}."""
+    by = {str(n): dict(zip(acceptance.COUNTERS, r)) for n, r in rows.items()}
+    return dict(spec=dict(accept_mode=mode, by_draft_tokens=by, drafted_tokens=sum(n * r[0] for n, r in rows.items()),
+                          **{c: sum(r[c] for r in by.values()) for c in acceptance.COUNTERS}))
+
+
+def acceptance_selftest():
+    table, tol = contracts.GOLDEN_AL, contracts.GOLDEN_AL_TOLERANCE
+    zero = spec_answer("synthetic", {})
+
+    def run(rows, mode="synthetic", before=zero, edit=None):
+        after = spec_answer(mode, rows)
+        if edit:
+            edit(after["spec"])
+        return acceptance.forced(before, after, table, tol)
+    good = run({3: (1000, 2060, 3050), 6: (500, 1480, 1975)})
+    assert good["ok"] and abs(good["golden_acceptance_length"] - (3.06 * 1000 + 3.96 * 500) / 1500) < 1e-9, good
+    assert abs(good["mix"]["3"] - 2 / 3) < 1e-9 and good["by_draft_tokens"]["6"]["acceptance_length"] == 3.96, good
+    assert run({3: (1000, 2060, 3060)}, before=spec_answer("synthetic", {3: (10, 21, 31)}))["ok"]
+    bad = dict(
+        above=run({3: (1000, 2200, 3200)}), below=run({3: (1000, 1900, 2900)}),
+        hidden_in_the_mix=run({3: (1000, 2200, 3200), 6: (1000, 2820, 3820)}),
+        real_mode=run({3: (1000, 2060, 3060)}, mode="real"), no_steps=run({}),
+        uncommitted=run({3: (1000, 2060, 2000)}), too_many=run({3: (1000, 2060, 3400)}),
+        beyond_the_draft=run({1: (1000, 1500, 2500)}), backwards=run({3: (5, 10, 15)}, before=spec_answer("synthetic", {3: (10, 21, 30)})),
+        total=run({3: (1000, 2060, 3060)}, edit=lambda s: s.update(verify_steps=900)),
+        drafted=run({3: (1000, 2060, 3060)}, edit=lambda s: s.update(drafted_tokens=6000)),
+        length_nine=run({9: (1000, 3000, 4000)}), absent=acceptance.forced({}, {}, table, tol))
+    assert not any(r["ok"] or not r["reason"] for r in bad.values()), {k: r for k, r in bad.items() if r["ok"]}
+    acceptance.delta(spec_answer("real", {}), spec_answer("real", {3: (10, 25, 35)}), "real")   # no length is imposed
+    try:
+        acceptance.delta(zero, spec_answer("synthetic", {3: (100, 206, 306)}), "real")
+    except AssertionError:
+        pass
+    else:
+        raise AssertionError("a check accepted forced acceptance")
+    print("selftest: forced acceptance OK;", len(bad), "rejected cases")
+
+
+def precision_selftest(contract):
+    src = ("import torch.distributed as dist\nfrom torch.distributed import _functional_collectives as fc\n"
+           "class Coll:\n    def ar(self, t):\n        return fc.all_reduce(t, 'SUM', 1)\n"
+           "def f(t):\n    dist.all_reduce(torch.zeros(1))\n    dist.all_gather([t], t)\n    return t.sum()\n")
+    assert precision.raw_sums(src, True) == [] and precision.raw_sums(src) == [5], precision.raw_sums(src)
+    assert precision.raw_sums(src + "def g(t):\n    dist.reduce_scatter(t, t)\n", True) == [11]
+    assert precision.raw_sums("from torch.distributed import all_reduce as x\n") == [1]
+    assert precision.verdict(dict(precision.WANT)) == []
+    for k, v in precision.WANT.items():
+        assert precision.verdict({**precision.WANT, k: "accepted" if v == "refused" else "refused"}), k
+    assert precision.verdict({"e4m1 lossy": "refused"}) and not precision.verdict(
+        {k: v for k, v in precision.WANT.items() if k != "e4m1 lossy"})
+    engines = dict(cores=[str(c) for c in range(64)], engines=64)
+    rows = [dict(type="drafter", window=contracts.DRAFT_WINDOW, visible_cores=str(c)) for c in range(64)]
+    assert evaluate.audit_drafters(rows, engines)["drafters"] == 64
+    for bad in (rows[:63], [], [dict(rows[0], window=4096)] + rows[1:]):
+        try:
+            evaluate.audit_drafters(bad, engines)
+        except AssertionError:
+            continue
+        raise AssertionError("the drafter audit accepted a missing or cut drafter")
+    print("selftest: precision audit rules OK")
 
 
 def hostwatch_selftest():

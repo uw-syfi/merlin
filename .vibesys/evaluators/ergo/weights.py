@@ -8,9 +8,10 @@ The operator mounts the Ergo model directory read-only (`ergo-model`, in jobs /v
   power-of-two scales, input-major; 123 of 126 expert tensors bit-exact, the rest within 3.2e-7 relative Frobenius,
   provenance in its fp8_manifest.json), every other tensor copied bit for bit. This is the checkpoint both tasks serve.
 - `derived`: per-rank re-layouts of that checkpoint which the committed profiles load: `shard-pool` with
-  `shards-v1-c1` (C1) and `shards-v1-c32`, and `shards-v1-c32-e4m1` (C32: the same expert bytes packed to 6 bits,
-  E4M1). The packing keeps every expert weight except 141,667 of them (layers 5, 59, 61, 62), all FP8 subnormals (at
-  most 6 x 2^-9 on a per-channel grid that reaches 192), which round to the nearest E4M1 value.
+  `shards-v1-c1` (C1) and `shards-v1-c32` (C32).
+- `refused`: `shards-v1-c32-e4m1`, the same expert bytes packed to 6 bits (E4M1). The packing rounds 141,667 weights
+  (layers 5, 59, 61, 62; all FP8 subnormals), and Ergo's precision policy wants the native values, so a service that
+  opens it fails. The six-bit form itself loses nothing on the other layers.
 - `drafters`: `dspark` = Amazon-FMR/Ergo-dspark, checked against its own SHA256SUMS. The service gets its path in
   ERGO_DSPARK_DIR.
 
@@ -78,6 +79,8 @@ def verify(pin=None, mount=None):
     t0 = time.monotonic()
     bad = []
     for rel, f in sorted(pin["files"].items()):
+        if rel.startswith(refused(pin)):
+            continue
         p = root / rel
         if not p.is_file():
             bad.append(f"{rel}: missing")
@@ -93,14 +96,19 @@ def verify(pin=None, mount=None):
         if hashlib.sha256(man.read_bytes()).hexdigest() != pin["manifest_sha256"]:
             bad.append("fp8_manifest.json: sha256 differs from the pin")
     require(not bad, "the pinned Ergo weights do not verify: " + "; ".join(bad[:8]))
-    return dict(files=len(pin["files"]), checkpoint=pin["checkpoint"], manifest_sha256=pin["manifest_sha256"],
+    return dict(files=len(allowed_paths(pin, root)), checkpoint=pin["checkpoint"], manifest_sha256=pin["manifest_sha256"],
                 seconds=round(time.monotonic() - t0, 1))
+
+
+def refused(pin):
+    """The pinned directories no service may read any more, as path prefixes (reference/weights_pin.json `refused`)."""
+    return tuple(d + "/" for d in pin.get("refused") or {})
 
 
 def allowed_paths(pin=None, mount=None):
     pin = pin or load_pin()
     root = Path(mount or MOUNT)
-    return {os.path.realpath(root / rel) for rel in pin["files"]}
+    return {os.path.realpath(root / rel) for rel in pin["files"] if not rel.startswith(refused(pin))}
 
 
 def watched_prefixes(mount=None):

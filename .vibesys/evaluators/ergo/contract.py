@@ -32,8 +32,8 @@ SERVICE = {
 # SemiAnalysis's published AgentX settings, the same as glm-agentx-uc-c64's: the harness's `agentx` preset with its
 # one-hour profiling window over all 393 sessions of the uncapped corpus (OBJECTIVE.md "One sample").
 MEASUREMENT = {
-    "harness": "agentx-harness==1.0.13 (PyPI wheel sha256 "
-               "221707d8ac0f69f4b3aa19fa11912b695aabe1cd3e77a6f81fe8335b74218c01)",
+    "harness": "agentx-harness==1.0.15 (PyPI wheel sha256 "
+               "73238c2a28b9fa2013aec229dd626011a1c33c2d6a634c61ae62b91c3773f2af)",
     "public_dataset": "semianalysis_cc_traces_weka_062126",
     "corpus": {
         "hf_repo": "semianalysisai/cc-traces-weka-062126",
@@ -58,9 +58,12 @@ GPU_POINTS = {
 }
 
 # InferenceX's golden acceptance lengths for this model and drafter (tokens per verify step, the bonus token included;
-# infx/golden_al_distribution/ergo-mxfp8__dspark__ergo-dspark__probabilistic-block.yaml, thinking on, read
-# 2026-12-26). Reported for reference: this task measures the engine's REAL acceptance (OBJECTIVE.md "Known gaps").
+# infx/golden_al_distribution/ergo-mxfp8__dspark__ergo-dspark__probabilistic-block.yaml at dc3e0018, thinking on, the
+# mode infx/srt_slurm/bind.py gives every AgentX run). A measure forces them, one per number of drafted tokens
+# (acceptance.py), and scores 0 when an achieved length is off by more than GOLDEN_AL_TOLERANCE.
 GOLDEN_AL = {"1": 1.85, "2": 2.52, "3": 3.06, "4": 3.44, "5": 3.73, "6": 3.96, "7": 4.07, "8": 4.28}
+GOLDEN_AL_TOLERANCE = 0.02
+DRAFT_WINDOW = 32768        # the drafter's own sliding_window (its config.json)
 
 TASK_KEYS = {"suite", "profile", "concurrency", "padded_batch", "leftover_fill_tokens"}
 

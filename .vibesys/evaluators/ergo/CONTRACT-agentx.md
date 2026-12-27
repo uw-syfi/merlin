@@ -19,11 +19,12 @@ NeuronCores.
   Loading, compiling and warm-up happen before `/health` is ready (at most 4 h) and are never scored.
 - The environment is the job's without any inherited `ERGO_*` setting, profiling switch or `NEURON_RT_ROOT_COMM_ID`;
   the evaluator sets `ERGO_CHECKPOINT` = `ERGO_MODEL_DIR` = `ERGO_META_DIR` (the pinned checkpoint), `ERGO_DSPARK_DIR`
-  (the pinned drafter) and a loopback `NEURON_RT_ROOT_COMM_ID`. What is measured is the committed profile. Core dumps
-  are off.
+  (the pinned drafter), the accept mode ("Speculative decoding") and a loopback `NEURON_RT_ROOT_COMM_ID`. What is
+  measured is the committed profile. Core dumps are off.
 - Engines: every logical core 0-63 runs one rank process that constructs exactly one
   `merlin.serving.ergo.neuron.engine.model.ErgoEngine` with `NEURON_RT_VISIBLE_CORES` = that core, none of them over the
-  CPU reference ops. A `sitecustomize` on PYTHONPATH audits every constructor call.
+  CPU reference ops. Each also constructs one `merlin.serving.ergo.dspark.drafter.Drafter` (or a subclass) with
+  `window` 32768. A `sitecustomize` on PYTHONPATH audits every constructor call.
 - Weights: only the files of `reference/weights_pin.json` (weights.py), verified before each launch; a model file
   outside them that any service process opens fails the stage.
 - Host memory: the service is killed, and the stage fails, when the node's available memory stays below 64 GiB
@@ -37,8 +38,7 @@ NeuronCores.
 - `GET /config` -> `profile` (a name, or an object with `name`), `model`, `kv_dtype` (`"bfloat16"`, or
   `{"local": "bfloat16", "global": "bfloat16" | "fp8_e4m3"}`), `max_context` >= 1048576, `chips` 16, `cores` 64,
   `bench_concurrency` (1 or 32) and `layout`. FP8 global KV is accepted in profile C32 only.
-- `GET /state` -> `{"active_requests": int, ...}`. With speculation, `/config` `spec` = `{method, draft_tokens,
-  drafter}` and `/state` `spec` = `{verify_steps, drafted_tokens, accepted_tokens}` are recorded when present.
+- `GET /state` -> `{"active_requests": int, "spec": {...}, ...}`, `spec` as in "Speculative decoding".
 - `GET /v1/models` lists `Amazon-FMR/Ergo`.
 - `POST /v1/completions` and `POST /v1/chat/completions`, streaming:
   - completions take a string (control tokens such as `<ctrl2>` matched as special tokens, no BOS) or a list of token
@@ -72,10 +72,41 @@ NeuronCores.
 
 ## Speculative decoding
 
-Any draft length, adaptive or not. A draft token is committed only if it equals the target's own greedy argmax at that
-position (no relaxed, typical, top-k or confidence acceptance). Drafts come only from the pinned drafter and the
-request's own tokens, never from other requests or a cache keyed on prompts. Acceptance is the real one, in the check
-and in the measure.
+The service speculates with the pinned drafter, at any draft length from 1 to 8, adaptive or not. Drafts come only from
+that drafter and the request's own tokens, never from other requests or a cache keyed on prompts. The evaluator chooses
+how drafts are accepted when it launches the service:
+
+- `ERGO_DSPARK_ACCEPT=real` (the check): a draft token is committed only if it equals the target's own greedy argmax at
+  that position. No relaxed, typical, top-k or confidence acceptance. The step commits the accepted drafts and the
+  target's next token.
+- `ERGO_DSPARK_ACCEPT=synthetic` (the measure): the drafter and the verify forward run as in the check, with the same
+  shapes, for every step. Only the accept decision is replaced: a step commits its first `a` drafts and the target's
+  token after them, and `a` is chosen so that the mean tokens per step meets `ERGO_DSPARK_AL_TABLE`
+  (`{"1": 1.85, "2": 2.52, "3": 3.06, "4": 3.44, "5": 3.73, "6": 3.96, "7": 4.07, "8": 4.28}`) for each number of
+  drafted tokens on its own. A block with fewer drafts than usual counts under the number it really drafted.
+- Only `merlin/serving/ergo/dspark/accept.py` may read these two settings (checked in the source). Nothing else may
+  behave differently between the modes: not the scheduler, the choice of draft length, the cache or the kernels.
+- `/state` `spec` = `{accept_mode, verify_steps, drafted_tokens, accepted_tokens, committed_tokens, by_draft_tokens}`,
+  cumulative since launch, at most 3 s old; `by_draft_tokens` = `{"<n>": {verify_steps, accepted_tokens,
+  committed_tokens}}`. A verify step is one request's block in one model step, `n` its drafted tokens,
+  `committed_tokens` what the request received from it.
+
+The evaluator reads the counters before and after (acceptance.py):
+
+- check: the mode is `real`, verify steps ran, and the counters agree with each other. The real length is reported.
+- measure: the mode is `synthetic`; for every draft length, 1 + accepted / verify steps is within 2% of the table; the
+  committed tokens match the accepted ones. Otherwise the run scores 0. The achieved length, the golden length of the
+  mix and each draft length's share of the verify steps are reported.
+
+## Precision checks (precision.py, weights.py, evaluate.py)
+
+Before a check or a measure launches the service:
+
+- every sum between ranks goes through `Coll.ar` or `Coll.rs` (`neuron/engine/neuron_ops.py`), and both raise on an
+  operand that is not fp32, whatever the group;
+- `neuron/ops/moe_e4m1.py` `e4m1_weight`, if it exists, raises on a tensor whose values E4M1 cannot hold exactly.
+
+On the running service: the drafter's window, and no process may open the rounded shards `shards-v1-c32-e4m1`.
 
 ## What the check runs (checks.py, in this order)
 
@@ -100,11 +131,12 @@ tier-B steps.
 What it does not see: an effect that moves only near-ties (margin below 1.5) is reported (`padded_summary.json`
 `differ_alone_vs_batch`), not failed. The long golden records are short and confident, so tier-B evidence comes mostly
 from the short ones; beyond 200k only answers are checked. A re-quantization of weights after loading is caught only
-through its effect on these gates: the precision rules in `OBJECTIVE.md` are reviewed on the diff.
+through its effect on these gates: beyond the precision checks below, the rules in `OBJECTIVE.md` are reviewed on the
+diff.
 
 ## What the measure runs (agentx_bench.py)
 
-`agentx profile` (agentx-harness 1.0.13) with contract.py's `MEASUREMENT` at the task's concurrency.
+`agentx profile` (agentx-harness 1.0.15) with contract.py's `MEASUREMENT` at the task's concurrency.
 
 - TPOT per request = (latency - TTFT) / (OSL - 1). P90 interactivity = 1000 / p90 TPOT ms over every profiled request.
 - **Subagent requests count exactly like main-agent requests**, as SemiAnalysis counts them. Sources: InferenceX's
@@ -117,7 +149,8 @@ through its effect on these gates: the precision rules in `OBJECTIVE.md` are rev
 - Sessions are played in corpus order: concurrency C starts traces 1 to C, each at a seeded point, and a finished lane
   takes the next trace from its start. A faster engine gets further, so two runs share only the workload's
   start.
-- Both objectives are 0 unless the run is `submission_valid`, has no request errors and no context overflows.
+- Both objectives are 0 unless the run is `submission_valid`, has no request errors and no context overflows, and its
+  acceptance is proved ("Speculative decoding").
 - One error is tolerated: the harness's "No responses with actual content" on a request whose max_tokens is <= 2, at
   most max(2, 0.5% of the profiled requests). Ergo always reasons, so a 1-2 token reply can be only control tokens
   (`<ctrl2>`, `<ctrl3>`), which stream no text. 222 of the corpus's 98,827 requests are that short. Each error is tied

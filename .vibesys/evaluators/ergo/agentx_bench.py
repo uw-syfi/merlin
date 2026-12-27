@@ -1,6 +1,6 @@
 """The AgentX benchmark run of the Ergo evaluator: the real SemiAnalysis harness, offline.
 
-One run = `agentx profile` (agentx-harness 1.0.13, baked into the task image with its corpus) against the service the
+One run = `agentx profile` (agentx-harness 1.0.15, baked into the task image with its corpus) against the service the
 evaluator launched, with contract.MEASUREMENT's settings and the task's concurrency C:
 
     agentx profile --url <service> --endpoint /v1/chat/completions --model Amazon-FMR/Ergo --tokenizer <checkpoint>

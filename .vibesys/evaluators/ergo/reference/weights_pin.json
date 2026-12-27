@@ -3,9 +3,11 @@
  "derived": [
   "shard-pool",
   "shards-v1-c32",
-  "shards-v1-c1",
-  "shards-v1-c32-e4m1"
+  "shards-v1-c1"
  ],
+ "refused": {
+  "shards-v1-c32-e4m1": "E4M1 packing that rounds 141,667 expert weights in layers 5, 59, 61 and 62"
+ },
  "drafters": [
   "dspark"
  ],
