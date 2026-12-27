@@ -6,8 +6,9 @@ Outputs. Needle documents of mixed lengths (one passes the KV split's 256k gate,
 ones end in a chunk of few rows) arrive staggered, so groups join and leave prompts in progress. Runs:
   off      without partial SP
   repeat   `off` again, on the pools and rings that `off` left behind: whether the base itself repeats
-  control  without it, arrivals in another order: other groups, other neighbours. Its distance from `off` is what
-           regrouping alone does to the numbers
+  control  without it, arrivals in another order. It does NOT show what other cuts do to the numbers: C32 without
+           partial SP prefills every request alone in the same four pieces, so 0.0 is expected here (it was, on the
+           device) and the lines below have no baseline for other cuts. `--trace-splits` measures one.
   on       with it, from zeroed KV pools
   stale    `on` again, on the pools and rings that `on` left behind: padded rows must not reach any output
 
@@ -314,6 +315,36 @@ def _rank(rank: int, cores: list, port: int, args) -> None:
         ops.set_option(k.strip(), int(v) if v.strip().isdigit() else v.strip())
     log("engine ready: layers", eng.cfg.num_hidden_layers, "layout", lay.name, "capacity", cap)
     alive(args.warm_stall)
+    if args.trace_splits:
+        from . import split_trace as T
+        from .warmup import pin_compiler_env
+        pin_compiler_env()  # (no warm-up: graphs come from the compile cache at their first use)
+        ls = Lockstep(eng, prof, cap, lambda: alive(args.warm_stall))
+        docs, _ = documents(ErgoTokenizer(meta_dir()))
+        text = docs[2][1]  # (the longest document but one: the prompt and its neighbours are parts of it)
+        ends = [T.TARGET]
+        for _, n in T.NEIGHBOURS:
+            ends.append(ends[-1] + n)
+        others = [(at, text[a:b]) for (at, _), a, b in zip(T.NEIGHBOURS, ends, ends[1:])]
+        g, *_, u = lay.attn_coords(rank)
+
+        def to_first(x):
+            out = [None] * len(cores) if rank == 0 else None
+            dist.gather_object(x, out, dst=0)
+            return out
+        res = T.run(ls, text[:T.TARGET], others, (g, u, lay.attn_tp), gather, to_first, log)
+        if rank == 0:
+            os.makedirs(args.out, exist_ok=True)
+            with open(os.path.join(args.out, "split_trace.json"), "w") as f:
+                json.dump(res, f)
+            for k, d in [*res["from_sp"].items(), ("psp_from_psp_alone", res["psp_from_psp_alone"])]:
+                log("SPLITS", k, json.dumps({q: [d[q][i] for i in (0, 1, 2, 3, 4, 8, 16, 32, 63)]
+                                             for q in ("median", "p99", "max", "last_row", "rows_not_bitwise")}),
+                    "first other (layer, row)", d["first_other"], "layer 0 worst", d["layer0_worst_rows"][:4])
+            log("RESULT", res["verdict"], "untraced same:", res["untraced_same"])
+        faulthandler.cancel_dump_traceback_later()
+        dist.all_reduce(torch.zeros(1))
+        return
     cases, _ = plan(prof, ops, max_context=_warmup_max_ctx(prof), groups=lay.attn_dp)
     rep = run_warmup(eng, cases, rank, lay.world, lay.attn_dp, prof.global_pages, prof.local_pages,
                      log=lambda *a: (alive(args.warm_stall), log(*a)), barrier=lambda: dist.all_reduce(torch.zeros(1)),
@@ -375,6 +406,8 @@ def main(argv=None) -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--cycles", type=int, default=12, help=f"cost: {CYCLE}-step cycles (one join each)")
     ap.add_argument("--max-tokens", type=int, default=16)
+    ap.add_argument("--trace-splits", action="store_true",
+                    help="only trace where prefills with other cuts part (split_trace.py); writes split_trace.json")
     ap.add_argument("--hbm-bar", type=float, default=23.44, help="GiB per logical core")
     ap.add_argument("--stall", type=int, default=600, help="seconds without a step")
     ap.add_argument("--warm-stall", type=int, default=1200, help="seconds without warm-up progress (cold compiles)")
