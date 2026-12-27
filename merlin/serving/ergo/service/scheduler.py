@@ -18,7 +18,8 @@ request (the owner's `ring`, the helpers' `sp_rings`) covering the whole step's 
 pieces' local K / V over attn_dp and every group writes all of them, and the global layers' CP path already writes /
 reads every group's rows (without CP a helper group would need the request's global pages too: no SP). An SP prefill
 starts at position 0 (a helper has no window before it) and ends for good when another request prefills. The helpers'
-rings are dropped when the prompt ends (decode runs in the owner group only).
+rings are dropped when the prompt ends (decode runs in the owner group only). `psp` replaces this by partial SP
+prefill: the groups without prefill work help the others' requests (psp.py).
 
 Step policy: `mixed` puts prefill chunks and decode rows in one step; otherwise prefill steps and decode steps
 alternate (decode first: a prefill step runs when prefill work is pending and either nothing decodes or
@@ -33,6 +34,7 @@ from dataclasses import dataclass, field
 
 from merlin.serving.ergo.neuron.engine.batch import FEED, PAGE_TOKENS as PAGE, RING_PAGES, SeqRows, StepBatch, window_first_page
 
+from . import psp
 from .kvcache import GlobalPool, Hit, KVGroup, OutOfPages, chain_hashes
 from .settings import Profile
 
@@ -202,6 +204,8 @@ class Scheduler:
         if self.live(g) >= self.max_seqs:
             return False
         need_l = self.lres + (len(hit.nodes[-1][1].host_window or ()) if hit.nodes else 0)
+        if self.prof.psp:
+            need_l -= psp.helper_pages(self, g)  # (`_place` frees them)
         if self.cp > 1:  # per allocation key: pages j >= depth of key smap.key(j), plus host fills of the hit's keys
             gpl = self.gpool
             need_k = self._stripe_pages(r, hit.depth)
@@ -250,6 +254,8 @@ class Scheduler:
 
     def _place(self, r: Request, g: int, hit: Hit) -> str:
         kv = self.kv[g]
+        if self.prof.psp:
+            psp.detach(self, g)
         r.group = g
         r.page_tuples = None
         if hit.depth:
@@ -388,14 +394,12 @@ class Scheduler:
         return True
 
     def _sp_end(self, r: Request) -> None:
-        if not r.sp_res:
-            return
-        for g, ring in r.sp_rings.items():
-            for p in ring.values():
-                self.kv[g].decref_l(p)
-        for g in range(self.groups):
-            self.out_l[g] -= r.sp_res - (self.lres if g == r.group else 0)
-        r.sp_rings, r.sp_res = {}, 0
+        for g in list(r.sp_rings):
+            psp.drop(self, r, g)
+        if r.sp_res:  # (partial SP's helper rings hold no reservation)
+            for g in range(self.groups):
+                self.out_l[g] -= r.sp_res - (self.lres if g == r.group else 0)
+        r.sp_res = 0
 
     def _sp_pieces(self, r: Request) -> list[SeqRows]:
         """One contiguous piece of the next <= groups x prefill_chunk prompt tokens per group (piece g -> group g)."""
@@ -478,7 +482,10 @@ class Scheduler:
         do_dec = any_dec and (self.prof.mixed or not do_pre)
         seqs: list[SeqRows] = []
         sp = None
-        if do_pre and self.prof.sp_prefill and self.cp > 1:  # (global layers: CP writes / reads every group's rows)
+        partial = do_pre and self.prof.psp and self.prof.sp_prefill and self.cp > 1
+        assert not (partial and self.prof.mixed), "psp needs prefill-only steps (mixed off)"
+        if do_pre and self.prof.sp_prefill and self.cp > 1 and not partial:
+            # (global layers: CP writes / reads every group's rows)
             lone = [r for rs in pre for r in rs]
             if self.prof.sp_oldest and not self.prof.mixed and len(lone) > 1:
                 lone = [min(lone, key=lambda q: q.admit_no)]  # the oldest; the others' prefill waits for it
@@ -503,7 +510,7 @@ class Scheduler:
                 for r in sorted(dec[g], key=lambda q: q.last_dec)[:self.prof.max_decode_rows]:
                     r.last_dec = self.step_no + 1
                     seqs.append(self._rows(r, r.pos, r.pos + 1, True))
-            if do_pre and sp is None:
+            if do_pre and sp is None and not partial:
                 budget = self.prof.prefill_chunk
                 cap = self.prof.prefill_seqs_per_group or len(pre[g])  # C32: 1 (no B2 prefill graph on demand)
                 for r in pre[g][:cap]:
@@ -514,6 +521,8 @@ class Scheduler:
                     budget -= end - r.pos
         if sp is not None:
             seqs.extend(self._sp_pieces(sp))
+        if partial:
+            seqs.extend(psp.pieces(self, pre))
         kind = "mixed" if (do_pre and do_dec) else ("prefill" if do_pre else "decode")
         self.step_no += 1
         self.since_prefill = 0 if do_pre else self.since_prefill + 1
@@ -636,7 +645,7 @@ class Scheduler:
             for g, ring in r.sp_rings.items():
                 for j in [j for j in ring if j < keep_from]:
                     self.kv[g].decref_l(ring.pop(j))
-            if r.sp_res and not r.prefilling:
+            if (r.sp_res or r.sp_rings) and not r.prefilling:
                 self._sp_end(r)
             if not s.sample:
                 continue

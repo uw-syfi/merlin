@@ -312,7 +312,8 @@ def test_c32b8_is_the_e4m1_bundle():
 def test_c32_is_the_c32s16_switch():
     """j1046 / fbdaee8 + #105: default C32 is s16mixk = C32S16 (16 slots/group, 256 local pages, 16 DP-local drafter
     slots/group, 6,943 global pages) + ERGO_KV_SLAB=1 + THP_MEM_ALLOC_ENABLE=1 + dspark_adaptive (n=3/n=6 mix) +
-    ERGO_CP_SHARED_S=7 + ERGO_CP_FLAT_BANKS=2 + local_attn=nkiv, differing from C32S16 only in those fields."""
+    ERGO_CP_SHARED_S=7 + ERGO_CP_FLAT_BANKS=2 + local_attn=nkiv + partial SP prefill (psp), differing from C32S16 only
+    in those fields."""
     from dataclasses import fields
     from merlin.serving.ergo.service.spec_batch import BatchSpecScheduler
 
@@ -334,7 +335,7 @@ def test_c32_is_the_c32s16_switch():
                                                      "ERGO_CP_SHARED_S", "ERGO_CP_FLAT_BANKS")} == \
         {k: v for k, v in e16.items() if k != "ERGO_CP_SHARED_S"}
     diff = {x.name for x in fields(a) if getattr(a, x.name) != getattr(s16, x.name)}
-    assert diff == {"name", "dspark_adaptive", "env", "dspark_batch_env", "engine_options"}, diff
+    assert diff == {"name", "dspark_adaptive", "psp", "env", "dspark_batch_env", "engine_options"}, diff
     sched = make_scheduler(p, 4, 64, 32, host_pages=8, max_seqs=16)
     assert isinstance(sched, BatchSpecScheduler) and sched.adaptive
 

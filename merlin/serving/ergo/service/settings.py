@@ -45,6 +45,9 @@ class Profile:
     admit_hit_first: bool = False  # admit waiting cache hits (deepest first) before cold prompts
     sp_resume_min: int = 0  # > 0: run SP prefill for prefix-hit follow-ups with >= N uncached tokens
     sp_oldest: bool = False  # run SP prefill for the oldest prefilling request even when others wait
+    psp: bool = False  # partial SP prefill (service/psp.py): every group runs its shortest prefill and idle groups help
+    #                    another group's; replaces sp_oldest / sp_resume_min (needs CP over the DP groups, mixed off)
+    psp_age_s: float = 60.0  # psp: a prefilling request older than this goes first, oldest first (0 = off)
     # DSPARK speculative decoding
     dspark_n: int = 0  # draft tokens per verify step (0 = off)
     dspark_batch: int = 0  # > 0 (with dspark_n): batched verify for concurrent requests
@@ -181,7 +184,7 @@ def _env_set(env: str, **kv) -> str:
 # 1,414.2 tok/s/chip (pre-slab-v3 LIFO flush fix and pre-pg=16 tracking fix).
 _S16 = PROFILES["C32S16"]
 PROFILES["C32"] = replace(
-    _S16, name="C32", dspark_adaptive=True,
+    _S16, name="C32", dspark_adaptive=True, psp=True,
     env=_env_set(_S16.env, ERGO_KV_SLAB=1, THP_MEM_ALLOC_ENABLE=1, ERGO_DSPARK_ADAPTIVE=1),
     dspark_batch_env=_env_set(_S16.dspark_batch_env, ERGO_CP_SHARED_S=7, ERGO_CP_FLAT_BANKS=2),
     engine_options=_env_set(_S16.engine_options, local_attn="nkiv"),

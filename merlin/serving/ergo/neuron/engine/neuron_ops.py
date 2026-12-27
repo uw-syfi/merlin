@@ -31,7 +31,7 @@ from dataclasses import replace
 
 import torch
 
-from .batch import PAGE_TOKENS as PAGE, WINDOW, StepBatch
+from .batch import PAGE_TOKENS as PAGE, WINDOW, StepBatch, sp_mode
 
 ROW_BUCKETS = (8, 64, 256, 1024, 2048, 4096)
 DECODE_ROWS = tuple(int(x) for x in os.environ.get("ERGO_DECODE_ROWS", "1,8,64,256,1024").split(","))
@@ -1476,8 +1476,7 @@ class NeuronOps:
                 cases[-1]["rows"] = int(R) if R else bucket(rows_, CP_ROWS)
         if pre:
             from .warmup import case
-            rids = {sq.rid for sq in pre}
-            kind = "sp_prefill" if len(pre) > 1 and len(rids) == 1 else "prefill"
+            kind = "sp_prefill" if sp_mode(pre) else "prefill"
             gpre = {}
             for sq in pre:
                 gpre.setdefault(sq.group, []).append(sq)
@@ -1494,6 +1493,10 @@ class NeuronOps:
                 return cases
             n = max(sq.n for sq in pre)
             cases.append(case(kind, 1, n, max(sq.end for sq in pre)))
+            if kind == "sp_prefill" and len({sq.rid for sq in pre}) > 1:
+                # pieces of several requests: the CP chunks run per group, also under cp_prefill_flat=2
+                cases[-1]["psp"] = True
+                cases[-1]["loc"] = max(kbucket(sq.end - max(0, sq.start - (WINDOW - 1))) for sq in pre)
             if dec:
                 cases[-1]["mixed"] = True  # decode rows in the step: no pre_rowcoll adoption
         return cases
@@ -1502,8 +1505,7 @@ class NeuronOps:
         """Tq of a prefill launch (k-th piece per group, row bucket R): largest piece's bucket, padded to SP_TQ on
         SP / past-gate launches, and to at least tq_floor(R) on CP multi-sequence launches (MULTI_PAD, de21ab9)."""
         Tq = max(bucket(sq.n, PRE_TQ) for sq in kth)
-        is_sp = len(kth) > 1 and len({sq.rid for sq in kth}) == 1
-        if self._past_gate(kth) or is_sp:
+        if self._past_gate(kth) or sp_mode(kth):
             return max(Tq, SP_TQ)
         if self.cp > 1 and tq_floor(R) > Tq:
             if (Tq, R) not in self.__dict__.setdefault("_multi_pads", set()):
@@ -1529,7 +1531,7 @@ class NeuronOps:
             per[sq.group] = per.get(sq.group, 0) + sq.n
         n = max(per.values()) if per else 1
         pre = [sq for sq in step.batch.seqs if sq.n > 1]
-        if len(pre) > 1 and len({sq.rid for sq in pre}) == 1 and len({sq.group for sq in pre}) == len(pre):
+        if sp_mode(pre) and len({sq.group for sq in pre}) == len(pre):
             n = max(n, SP_TQ)  # SP prefill: rows padded as the pieces (one warmed graph set per C bucket)
         if pre and self._past_gate(pre):
             n = max(n, SP_TQ)  # past-gate prefill rows padded as a full chunk (warmed graphs)
@@ -1671,14 +1673,13 @@ class NeuronOps:
             kth = [gpre[g][k] for g in groups if k < len(gpre[g])]
             Tq = self._prefill_tq(kth, R)
             past_gate = self._past_gate(kth)
-            is_sp = len(kth) > 1 and len({sq.rid for sq in kth}) == 1  # SP prefill: pieces of one request
             Sks = {kind: max(sk([sq], kind) for sq in kth) for kind in ("global", "local")}
             if past_gate:  # pad local window keys to the full chunk's warmed local graph
                 Sks["local"] = max(Sks["local"], kbucket(SP_TQ + WINDOW - 1))
             mine = [(gpre[self.g][k], span[(gpre[self.g][k].rid, gpre[self.g][k].start)])] \
                 if k < len(gpre[self.g]) else []
             launches.append(build(mine, 1, Tq, Sks))
-            if is_sp:  # SP prefill (scheduler)
+            if sp_mode(kth):  # SP prefill (scheduler)
                 self._sp_slots(launches[-1], kth, Tq, scratch_l)
             if self.cp > 1:
                 launches[-1]["idx"]["cp"] = self._cp_index("pre", [gpre[g][k] if k < len(gpre.get(g, [])) else None
@@ -1869,13 +1870,13 @@ class NeuronOps:
 
     def _sp_slots(self, ln, kth, Tq: int, scratch: int) -> None:
         """Local layers of an SP launch: write slots [dp*Tq] (gathered row g*Tq + i = piece of group g, row i) in this
-        group's pool (its piece's lpages cover the whole step's window). A group without a piece (the warm-up's mixed
-        'pre_dec' cases; the scheduler gives every group one) has no ring of this request: every row goes to scratch."""
+        group's pool (its piece's lpages cover the whole step's window). Rows of another request (partial SP: each group
+        keeps its own) go to scratch, and all rows on a group without a piece."""
         mine = next((sq for sq in kth if sq.group == self.g), None)
         sw = torch.full((self.dp * Tq,), scratch, dtype=torch.long)
         if mine is not None:
             pages = torch.tensor(mine.lpages)
-            for sq in kth:
+            for sq in (x for x in kth if x.rid == mine.rid):
                 pos = torch.arange(sq.start, sq.end)
                 sw[sq.group * Tq:sq.group * Tq + sq.n] = pages[pos // PAGE - mine.lbase] * PAGE + pos % PAGE
         ix = ln["idx"]["local"]
