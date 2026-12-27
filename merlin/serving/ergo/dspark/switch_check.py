@@ -32,9 +32,16 @@ them back. The device memory in use is sampled every second on every rank from s
 against --hbm-bar (it does not decide the exit code). The driver's own peak counter also covers earlier processes, so it
 counts only where it rose during this run.
 
-A stall (no step or warm-up case for --stall / --warm-stall seconds) prints every thread's stack and exits non-zero.
-Each rank runs the same scheduler in lock step; no profiling. Writes <out>/switch_check.json at the
-end, with the device memory by category.
+--warm-spec-only is the short form: it loads, warms up the drafter's cases (all graphs of both modes and the switches
+between them) and ends.
+
+Every warm-up case is printed before it starts. A stall is --stall seconds (300) without a step, case or timing block on
+any rank while no compiler runs (--warm-stall with one): the parent prints the ranks' stacks, equal ones together, and
+ends the job with a failure. Each rank runs the same scheduler in lock step; no profiling. Files in <out>:
+
+  switch_check.json     rewritten after every part ("partial" until the verdict), with the device memory by category
+  warmup/rank<r>.json   the rank's warm-up times and phase A errors
+  stacks/rank<r>.txt    every thread's stack at a stall
 
     python -m merlin.serving.ergo.dspark.switch_check --out DIR
 """
@@ -44,11 +51,14 @@ from __future__ import annotations
 import argparse
 import copy
 import faulthandler
+import glob
 import json
 import logging
 import multiprocessing as mp
 import os
 import random
+import re
+import signal
 import socket
 import statistics
 import sys
@@ -134,11 +144,90 @@ def lone_steps(eng, ctx: int, steps: int, global_pages: int, local_pages: int, c
     return out
 
 
+def _ranges(ranks: list) -> str:
+    out = []
+    for r in sorted(ranks):
+        if out and out[-1][1] == r - 1:
+            out[-1][1] = r
+        else:
+            out.append([r, r])
+    return ",".join(str(a) if a == b else f"{a}-{b}" for a, b in out)
+
+
+def _main_stack(dump: str) -> str:
+    """The thread that runs _rank out of a faulthandler dump of all threads, file paths cut to two parts."""
+    threads = re.split(r"^(?=(?:Current thread|Thread) 0x)", dump, flags=re.M)
+    t = next((x for x in threads if re.search(r" in _rank$", x, re.M)), dump)
+    return "\n".join(re.sub(r'"[^"]*?([^"/]+/[^"/]+)"', r"\1", x) for x in t.splitlines() if x.startswith("  File"))
+
+
+class _Watch:
+    """The parent's view of the ranks' progress: each rank beats with what it does now."""
+
+    def __init__(self, ctx, n: int, out: str, slow: float):
+        self.n, self.out, self.slow = n, out, slow
+        # (no locks: a rank that dies in a write must not block the parent)
+        self.limit = ctx.Value("d", 0.0, lock=False)  # seconds without a beat of any rank
+        self.beats = ctx.Array("d", [time.monotonic()] * n, lock=False)
+        self.at = [ctx.Array("c", 120, lock=False) for _ in range(n)]
+
+    def arm(self, rank: int) -> None:
+        """In the rank: SIGUSR1 writes all its threads' stacks to its own file (also while it waits in C code)."""
+        d = os.path.join(self.out, "stacks")
+        os.makedirs(d, exist_ok=True)
+        faulthandler.register(signal.SIGUSR1, file=open(os.path.join(d, f"rank{rank}.txt"), "w"), all_threads=True)
+
+    def beat(self, rank: int, limit: float, what: str = "") -> None:
+        if what:
+            self.at[rank].value = what.encode()[:119]
+        self.limit.value = limit
+        self.beats[rank] = time.monotonic()
+
+    @staticmethod
+    def compiling() -> bool:
+        for f in glob.glob("/proc/[0-9]*/cmdline"):
+            try:
+                with open(f, "rb") as h:
+                    if b"neuronx-cc" in h.read():
+                        return True
+            except OSError:
+                pass
+        return False
+
+    def stalled(self) -> str:
+        idle = time.monotonic() - max(self.beats)
+        if idle <= self.limit.value or (idle <= self.slow and self.compiling()):
+            return ""
+        return f"STALL: no progress on any rank for {idle:.0f} s"
+
+    def report(self, procs, why: str, wait: float = 3.0) -> None:
+        """Print, and keep in <out>/stall.txt, where every rank is."""
+        for p in procs:
+            if p.exitcode is None:
+                os.kill(p.pid, signal.SIGUSR1)
+        time.sleep(wait)
+        groups: dict = {}
+        for r in range(self.n):
+            try:
+                with open(os.path.join(self.out, "stacks", f"rank{r}.txt")) as f:
+                    stack = _main_stack(f.read())
+            except OSError:
+                stack = ""
+            groups.setdefault((self.at[r].value.decode(errors="replace"), stack or "  (no stack)"), []).append(r)
+        text = why + "".join(f"\n--- ranks {_ranges(v)} ({len(v)}), last: {at or '-'}\n{stack}"
+                             for (at, stack), v in sorted(groups.items(), key=lambda x: len(x[1])))
+        print(text, flush=True)
+        with open(os.path.join(self.out, "stall.txt"), "w") as f:
+            f.write(text + "\n")
+
+
 def _divergence(a, b):
     return next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), None if len(a) == len(b) else min(len(a), len(b)))
 
 
-def _rank(rank: int, cores: list, port: int, args) -> None:
+def _rank(rank: int, cores: list, port: int, args, watch: _Watch) -> None:
+    watch.arm(rank)
+    watch.beat(rank, args.load_timeout, "loading")
     os.environ["NEURON_RT_NUM_CORES"] = "1"
     os.environ["NEURON_RT_VISIBLE_CORES"] = str(cores[rank])
     os.environ["NEURON_RT_DISABLE_EXECUTION_BARRIER"] = "1"
@@ -163,40 +252,65 @@ def _rank(rank: int, cores: list, port: int, args) -> None:
         if rank == 0:
             print(f"[{time.time() - t0:7.1f}s]", *a, flush=True)
 
-    def alive(s=args.stall):  # re-arms the stall timer
-        faulthandler.dump_traceback_later(s, exit=True)
+    def alive(what=""):
+        watch.beat(rank, args.stall, what)
 
     prof = S.get("C1")
     prof = replace(prof, global_pages=prof.global_pages - args.spare_pages)
     n = prof.dspark_n
     lay = B._layout(len(cores), prof.layout)
-    faulthandler.dump_traceback_later(args.load_timeout, exit=True)
     eng, cap = build_rank_engine(rank, lay, prof, torch.device("neuron:0"))
     ops = eng.ops
     for item in filter(None, prof.engine_options.split(";")):
         k, v = item.split("=", 1)
         ops.set_option(k.strip(), int(v) if v.strip().isdigit() else v.strip())
-    res = dict(max_ms=args.max_ms, ctx=args.ctx, layers=eng.cfg.num_hidden_layers, runs={}, hbm={})
+    res = dict(partial=True, max_ms=args.max_ms, ctx=args.ctx, layers=eng.cfg.num_hidden_layers, runs={}, hbm={})
+
+    def save(**kw):
+        """switch_check.json as far as it is known."""
+        res.update(kw)
+        if rank == 0:
+            os.makedirs(args.out, exist_ok=True)
+            f_ = os.path.join(args.out, "switch_check.json")
+            with open(f_ + ".tmp", "w") as f:
+                json.dump(res, f, indent=1)
+            os.replace(f_ + ".tmp", f_)
 
     def hbm(label):
         gib = {k: round(v / 2**30, 3) for k, v in B.hbm(cores[rank]).items()}
         res["hbm"][label] = gib
         log("HBM", label, json.dumps(gib))
+        save()
 
     log("engine ready: layers", eng.cfg.num_hidden_layers, "layout", lay.name, "capacity", cap)
     hbm("loaded")
-    alive(args.warm_stall)
+    alive("ring broadcast self-test")
     ops.dspark.warm_rings()  # (the warm-up runs it last; here a wrong broadcast ends the check before the long part)
     log("ring broadcast self-test passed")
     cases, _ = plan(prof, ops, max_context=_warmup_max_ctx(prof), groups=lay.attn_dp)
+    if args.warm_spec_only:  # (phase A still gives every case to another rank)
+        cases = [c for c in cases if c["kind"].startswith("spec")]
+
+    def progress(*a):
+        alive(" ".join(map(str, a)))
+        log(*a)
     rep = run_warmup(eng, cases, rank, lay.world, lay.attn_dp, prof.global_pages, prof.local_pages,
-                     log=lambda *a: (alive(args.warm_stall), log(*a)), barrier=lambda: dist.all_reduce(torch.zeros(1)),
-                     max_context=prof.max_context, chunk=prof.prefill_chunk)
+                     log=progress, barrier=lambda: dist.all_reduce(torch.zeros(1)), max_context=prof.max_context,
+                     chunk=prof.prefill_chunk)
+    os.makedirs(os.path.join(args.out, "warmup"), exist_ok=True)
+    with open(os.path.join(args.out, "warmup", f"rank{rank}.json"), "w") as f:
+        json.dump({k: rep.get(k) for k in ("total_s", "phase_a_s", "phase_a_errors", "precompile_retries", "per_case",
+                                           "summary")}, f, indent=1)
     ops.warm_keys = {x for c in cases for x in c.get("parts", [c["key"]])}
     res["precompile_retries"] = rep.get("precompile_retries", 0)
     log("warm-up", rep["total_s"], "s,", len(cases), "cases, compile retries on rank 0:", res["precompile_retries"])
     hbm("warm")
-    alive()
+    alive("runs")
+    if args.warm_spec_only:
+        save(partial=False, ok=True, warm_s=rep["total_s"], cases=[c["label"] for c in cases])
+        log("RESULT", json.dumps(dict(ok=True, warm_spec_only=True, cases=len(cases), warm_s=rep["total_s"])))
+        dist.all_reduce(torch.zeros(1))
+        sys.exit(0)
     ondemand = []
 
     class _H(logging.Handler):
@@ -217,6 +331,8 @@ def _rank(rank: int, cores: list, port: int, args) -> None:
     def run(name, tokens, drafts=None):
         """tokens: rid -> output length; drafts(rid, anchor position) replaces the batched blocks' drafts."""
         p = replace(prof, dspark_n=0, dspark_batch=0) if name == "plain" else prof
+        log("RUN", name, "start")
+        alive(f"run {name}")
         reset_kv(ops)
         sched = make_scheduler(p, cap["groups"], cap["global_pages"], cap["local_pages"], max_seqs=cap["max_seqs"],
                                cp=cap.get("cp", 1), split_from=cap.get("split_from"), split_rep=cap.get("split_rep"))
@@ -252,6 +368,7 @@ def _rank(rank: int, cores: list, port: int, args) -> None:
         res["runs"][name] = dict(steps_ms=steps, first_ms=first, stats=st, s=round(time.time() - t_run, 1))
         log("RUN", name, json.dumps(steps), "first after a switch:", first, json.dumps(
             {k: st.get(k) for k in ("decode_steps", "spec_blocks", "spec_accepted", "spec_to_batched", "spec_to_lone")}))
+        save()
         return outs
 
     q = args.stage  # tokens per stage of the one-token-per-step runs; the accepting runs need more per stage
@@ -275,6 +392,8 @@ def _rank(rank: int, cores: list, port: int, args) -> None:
 
     # ---- timings
     d = ops.dspark
+    log("BCAST start")
+    alive("bcast timing")
     bc = []
     for _ in range(12):
         dist.all_reduce(torch.zeros(1))
@@ -285,15 +404,17 @@ def _rank(rank: int, cores: list, port: int, args) -> None:
         alive()
     res["bcast_ms"] = dict(p50=round(statistics.median(bc[2:]), 2), max=round(max(bc[2:]), 2))
     log("BCAST", res["bcast_ms"])
+    save()
 
     old = with_tp_mlp(d)
 
     def lone(dr, steps):
         ops.dspark = dr
+        alive(f"lone timing, {steps} steps, mlp over {dr.mlp_axis}")
         out = lone_steps(eng, args.ctx, steps, prof.global_pages, prof.local_pages, cap.get("cp", 1))
         alive()
         return out
-    alive(args.warm_stall)
+    log("LONE start")
     for dr in (d, old):
         lone(dr, 12)  # (the attn_tp drafter's regions compile here)
     blocks = [(k, lone(dr, args.ab_steps)) for _ in range(args.ab_rounds)
@@ -324,27 +445,29 @@ def _rank(rank: int, cores: list, port: int, args) -> None:
     dist.broadcast_object_list(verdict, src=0)
     res.update(slow=slow, ondemand=ondemand, ok=bool(res["exact"] and res["exact_kernel"] and verdict[0]
                                                      and not ondemand))
+    save(partial=False)
     if rank == 0:
-        os.makedirs(args.out, exist_ok=True)
-        with open(os.path.join(args.out, "switch_check.json"), "w") as f:
-            json.dump(res, f, indent=1)
         log("RESULT", json.dumps({k: res[k] for k in ("ok", "exact", "exact_kernel", "divergence_from_plain",
                                                       "divergence_from_wrong", "slow", "ondemand", "lone_ms",
                                                       "bcast_ms", "hbm")}))
-    faulthandler.cancel_dump_traceback_later()
     dist.all_reduce(torch.zeros(1))  # (gloo, CPU: dist.barrier() asks the device for hooks it lacks)
     sys.exit(0 if res["ok"] else 1)
 
 
-def _supervise(procs, grace: float = 10.0, kill: float = 15.0) -> int:
+def _supervise(procs, grace: float = 10.0, kill: float = 15.0, watch=None) -> int:
     """Wait for all ranks -> exit code. After the first failure the others get `grace` seconds in all to print their
-    verdict or stack, then SIGTERM, then after `kill` seconds more SIGKILL."""
-    rc, t_fail, sent = 0, None, None
+    verdict, then SIGTERM, then after `kill` seconds more SIGKILL. A stall (`watch`) is a failure of all."""
+    rc, t_fail, sent, t_look = 0, None, None, time.monotonic()
     while any(p.exitcode is None for p in procs):
         time.sleep(0.2)
         bad = next((p.exitcode for p in procs if p.exitcode), 0)
         if bad and t_fail is None:
             rc, t_fail = (bad if bad > 0 else 1), time.monotonic()
+        if t_fail is None and watch is not None and time.monotonic() - t_look > 1.0:
+            t_look, why = time.monotonic(), watch.stalled()
+            if why:
+                watch.report(procs, why)
+                rc, t_fail = 1, time.monotonic() - grace
         if t_fail is None:
             continue
         late = time.monotonic() - t_fail
@@ -367,9 +490,10 @@ def main(argv=None) -> None:
     ap.add_argument("--ab-rounds", type=int, default=5)
     ap.add_argument("--spare-pages", type=int, default=384)
     ap.add_argument("--hbm-bar", type=float, default=23.44, help="GiB per rank, reported only")
-    ap.add_argument("--stall", type=int, default=600, help="seconds without a step")
-    ap.add_argument("--warm-stall", type=int, default=1200, help="seconds without warm-up progress (cold compiles)")
-    ap.add_argument("--load-timeout", type=int, default=1800, help="seconds to load the weights")
+    ap.add_argument("--stall", type=int, default=300, help="seconds without progress on any rank")
+    ap.add_argument("--warm-stall", type=int, default=1200, help="the same while a compiler runs")
+    ap.add_argument("--load-timeout", type=int, default=600, help="seconds to load the weights")
+    ap.add_argument("--warm-spec-only", action="store_true", help="load, warm up the drafter's cases only, and end")
     ap.add_argument("--prompt-ids", default="", help="JSON list of 4 token id lists (default: random tokens)")
     ap.add_argument("--out", default=os.environ.get("VIBESYS_ARTIFACTS_DIR", "logs/switch_check"))
     args = ap.parse_args(argv)
@@ -392,10 +516,13 @@ def main(argv=None) -> None:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
     ctx = mp.get_context("spawn")
-    procs = [ctx.Process(target=_rank, args=(r, cores, port, args)) for r in range(64)]
+    os.makedirs(args.out, exist_ok=True)
+    watch = _Watch(ctx, 64, args.out, args.warm_stall)
+    watch.limit.value = args.load_timeout
+    procs = [ctx.Process(target=_rank, args=(r, cores, port, args, watch)) for r in range(64)]
     for p in procs:
         p.start()
-    sys.exit(_supervise(procs))
+    sys.exit(_supervise(procs, watch=watch))
 
 
 if __name__ == "__main__":
