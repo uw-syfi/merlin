@@ -148,3 +148,32 @@ def test_cp_out_of_pages_preempts_not_crash():
     for rid, p in enumerate(ps):
         assert outs[rid] == expected(p, 200), rid  # before + after the preemption
     assert sched.idle()
+
+
+def test_c32s4_many_short_requests_split_every_prefill():
+    """C32S4's local pages carry 120 short requests, 4 at a time per group: exact outputs, no preemption, and every
+    prefill that is split over the groups finds the local pages it needs (at 16 slots most of them do not)."""
+    import random
+
+    prof = replace(S.get("C32S4"), host_pages=96)
+    split = []
+
+    class Count(Scheduler):
+        def _sp_start(self, r):
+            split.append(super()._sp_start(r))
+            return split[-1]
+
+    slots, local = prof.max_seqs, prof.local_pages - 1  # one page is the engine's scratch page
+    sched = Count(prof, 4, 400, local, host_pages=96, max_seqs=slots, cp=8, split_from=96, split_rep=200)
+    runner = SPStub(4, sched.smap.total_ids(), local, slots)
+    rng = random.Random(1)
+    prompts = [[rng.randrange(3, 30000) for _ in range(rng.randrange(200, 1500))] for _ in range(120)]
+    for i, p in enumerate(prompts):
+        sched.add(i, p, 8 + i % 40, ignore_eos=True)
+    outs = {}
+    while (b := sched.schedule()) is not None:
+        for rid, tok, _ in sched.complete(b, runner.step(b)):
+            outs.setdefault(rid, []).append(tok)
+    assert not sched.waiting and not sched.stats.get("preempted", 0)
+    assert all(outs[i] == expected(p, 8 + i % 40) for i, p in enumerate(prompts))
+    assert len(split) >= 100 and all(split), (len(split), sum(split))

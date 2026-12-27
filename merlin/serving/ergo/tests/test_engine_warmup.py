@@ -657,6 +657,7 @@ def _c32_ops(prof):
     ("C32S16", False, 6, 4),
     ("C32S16", True, 6, 4),
     ("C32", True, 6, 7),
+    ("C32S4", True, 6, 7),
 ])
 def test_batched_verify_plan_covers_every_cp_index_shape(monkeypatch, name, adaptive, n, ss):
     """9df1a96: every reachable batched-verify step class (n=6, n=3, adaptive n=3/n=6 mix, C32B8/C32S16/C32,
@@ -734,3 +735,35 @@ def test_batched_verify_plan_covers_every_cp_index_shape(monkeypatch, name, adap
 
 
 
+
+
+def test_c32s4_warms_the_shapes_of_c32(monkeypatch):
+    """4 slots per group and more global pages: the same graphs as C32, and a warmed one for every sequence-parallel
+    prefill context up to the larger KV capacity."""
+    from types import SimpleNamespace
+
+    from merlin.serving.ergo.dspark.batch_drafter import warm_cases_b
+    from merlin.serving.ergo.neuron.engine import cp_attn as CPA
+    from merlin.serving.ergo.neuron.engine import neuron_ops as NO
+    from merlin.serving.ergo.neuron.engine.runner import _warmup_max_ctx
+
+    monkeypatch.setattr(CPA, "SHARED_S", 7)
+    monkeypatch.setattr(CPA, "FLAT_PAGES", 64)
+    monkeypatch.setenv("ERGO_WARMUP_PAST_GATE", "1")
+    monkeypatch.setenv("ERGO_WARMUP_TRANSITIONS", "1")
+    monkeypatch.setattr(NO, "DECODE_ROWS", (8, 16, 32, 64, 256, 1024))
+    monkeypatch.setattr(NO, "DECODE_ATTN_ROWS", None)
+    parts = {}
+    for name in ("C32", "C32S4"):
+        prof = S.get(name)
+        ops, _ = _c32_ops(prof)
+        cases, summ = WU.plan(prof, ops=ops, max_context=_warmup_max_ctx(prof), groups=4)
+        have = {repr(x) for c in cases for x in ops.shape_parts(c)}
+        top = min(WU.kv_capacity(ops), prof.max_context)
+        miss = [cx for cx in range(8192, top + 1, 4096)
+                if not {repr(x) for x in ops.shape_parts(WU.case("sp_prefill", 1, 1024, cx))} <= have]
+        assert not miss and not summ["capped"], (name, top, miss[:5])
+        ops.dspark = SimpleNamespace(n=prof.dspark_n, max_track=4 * prof.dspark_track_per_group)
+        cases = cases + warm_cases_b(prof, ops, 4, [4096], plan=cases)
+        parts[name] = {p for c in cases for p in c.get("parts", [])}
+    assert parts["C32S4"] == parts["C32"]

@@ -187,6 +187,15 @@ PROFILES["C32"] = replace(
     engine_options=_env_set(_S16.engine_options, local_attn="nkiv"),
 )
 
+# C32 with 4 requests at a time per group: the drafter rings and local pages this frees become global pages. Each
+# request decodes faster and longer sessions stay cached, but more requests wait for a slot. Not the default.
+C32S4_LOCAL_PAGES, C32S4_SLOTS = 256, 4
+C32S4_GLOBAL_PAGES = hbm.fit_global_pages("C32", "fp8", C32S4_LOCAL_PAGES, C32S4_SLOTS, C32_DRAFT_WINDOW)
+PROFILES["C32S4"] = replace(
+    PROFILES["C32"], name="C32S4", max_seqs=C32S4_SLOTS, dspark_track_per_group=C32S4_SLOTS, local_pages=C32S4_LOCAL_PAGES,
+    global_pages=C32S4_GLOBAL_PAGES, dspark_batch_global_pages=C32S4_GLOBAL_PAGES,
+)
+
 
 def get(name: str) -> Profile:
     """A profile by name; env ERGO_PROFILE_OVERRIDES="key=value,..." overrides fields (tests, experiments)."""

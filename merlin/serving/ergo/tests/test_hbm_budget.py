@@ -17,7 +17,7 @@ def _kv(name):
             int(env.get("ERGO_DSPARK_WINDOW", "32768")))
 
 
-@pytest.mark.parametrize("name,rest", [("C32", "C32"), ("C32S16", "C32"), ("C1", "C1")])
+@pytest.mark.parametrize("name,rest", [("C32", "C32"), ("C32S16", "C32"), ("C32S4", "C32"), ("C1", "C1")])
 def test_profile_fits_the_bar(name, rest):
     from merlin.serving.ergo.neuron.engine.layout import PRESETS
 
@@ -28,8 +28,9 @@ def test_profile_fits_the_bar(name, rest):
     assert peak <= hbm.BAR_GIB, (name, kv, peak)
 
 
-def test_c32_page_count_is_the_largest_that_fits():
-    dt, pages, local, tracks, window = _kv("C32")
+@pytest.mark.parametrize("name", ["C32", "C32S4"])
+def test_c32_page_count_is_the_largest_that_fits(name):
+    dt, pages, local, tracks, window = _kv(name)
     room = hbm.BAR_GIB - hbm.SPREAD_GIB
     assert hbm.peak_gib("C32", dt, pages, local, tracks, window) <= room
     assert hbm.peak_gib("C32", dt, pages + 1, local, tracks, window) > room
@@ -37,9 +38,10 @@ def test_c32_page_count_is_the_largest_that_fits():
     assert hbm.peak_gib("C32", dt, 9525, local, tracks, window) > hbm.BAR_GIB
 
 
-def test_c32_leaves_the_start_up_probe_its_margin():
+@pytest.mark.parametrize("name", ["C32", "C32S4"])
+def test_c32_leaves_the_start_up_probe_its_margin(name):
     """That launch held 23.322 GiB after warm-up at 9,525 pages, on its highest rank."""
-    dt, pages, local, tracks, window = _kv("C32")
+    dt, pages, local, tracks, window = _kv(name)
     failed = hbm.kv_bytes(dt, 9525, 256, 16, 4096)
     after_warmup = 23.322 + (hbm.kv_bytes(dt, pages, local, tracks, window) - failed) / hbm.GIB
     assert after_warmup + hbm.PROBE_GIB + hbm.SPREAD_GIB <= hbm.BAR_GIB, after_warmup
