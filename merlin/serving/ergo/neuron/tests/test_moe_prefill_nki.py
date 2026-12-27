@@ -519,11 +519,19 @@ def test_prefill_self_test_passes_and_fails(monkeypatch):
             t = tuple(torch.from_numpy(np.asarray(o)) for o in out)
             if name == "ep_prefill":
                 t[0][off[0]] += off[1]
+                if narrow:
+                    t[0][:, :Hd] = t[0][:, :Hd].to(torch.bfloat16).float()
             return t if len(t) > 1 else t[0]
         return None, None, run
     monkeypatch.setattr(MD, "_kern", kern)
-    off = ((0, 0), 0.0)
-    assert moe_kl.prefill_self_test(L, "cpu", 384) < 1e-2
+    off, narrow = ((0, 0), 0.0), False
+    # Tighter than the start-up limit (1e-2), which BF16 accumulation would pass. These are simulator numbers: the
+    # kernel is off by 1.3e-4, one BF16 rounding of its sum (the mildest way back to BF16) gives 1.7e-3.
+    assert moe_kl.prefill_self_test(L, "cpu", 384, tol=5e-4) < 2.5e-4
+    narrow = True
+    with pytest.raises(RuntimeError, match="prefill MoE self-test failed: rows"):
+        moe_kl.prefill_self_test(L, "cpu", 384, tol=5e-4)
+    narrow = False
     off = ((slice(0, 128), slice(0, Hd)), 1.0)
     with pytest.raises(RuntimeError, match="rows 0..127"):
         moe_kl.prefill_self_test(L, "cpu", 384)

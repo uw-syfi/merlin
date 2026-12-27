@@ -17,15 +17,32 @@ def _kv(name):
             int(env.get("ERGO_DSPARK_WINDOW", "32768")))
 
 
-@pytest.mark.parametrize("name,rest", [("C32", "C32"), ("C32S16", "C32"), ("C1", "C1")])
-def test_profile_fits_the_bar(name, rest):
+# The served page counts come from hbm.py's own sum, so these numbers are written out here and not taken from it: the
+# highest rank's peak in a one-hour run (GiB), that run's (global pages, local pages, tracks, drafter window), and what
+# the served programs hold on top of that run's (GiB: C32's drafter programs 0.143, fp32 prefill scratch 0.0625).
+MEASURED = {
+    "C32": (23.426, (9655, 256, 10, 4096), 0.143 + 0.0625),
+    "C1": (23.382, (1870, 64, 1, 32768), 0.0625),
+}
+
+
+def _peak(run, kv_dtype, pages, local, tracks, window):
+    """The run's peak moved to another KV configuration, in GiB."""
+    page = 16 * 2 * 128 * {"fp8": 128 + 4, "bf16": 256}[kv_dtype]
+    size = lambda p, l, t, w: p * page + l * 48 * 2 * 128 * 256 + t * 5 * 2 * 256 * (w + 128)  # noqa: E731
+    peak, ran, programs = MEASURED[run]
+    return peak + programs + (size(pages, local, tracks, window) - size(*ran)) / 2**30
+
+
+@pytest.mark.parametrize("name,run", [("C32", "C32"), ("C32S16", "C32"), ("C1", "C1")])
+def test_profile_fits_the_bar(name, run):
     from merlin.serving.ergo.neuron.engine.layout import PRESETS
 
-    kv = _kv(name)
-    assert kv[0] == (PRESETS[S.get(name).layout].global_kv_dtype or "bf16")
-    peak = hbm.peak_gib(rest, *kv)
-    print(name, kv, round(peak, 3))
-    assert peak <= hbm.BAR_GIB, (name, kv, peak)
+    dt, pages, *rest = _kv(name)
+    assert dt == (PRESETS[S.get(name).layout].global_kv_dtype or "bf16")
+    assert _peak(run, dt, pages, *rest) <= 23.44, (name, pages)
+    # The bound is sharp: 0.05 GiB of further pages does not fit.
+    assert _peak(run, dt, pages + int(0.05 * 2**30 / hbm.GLOBAL_PAGE[dt]), *rest) > 23.44
 
 
 def test_c32_page_count_is_the_largest_that_fits():
