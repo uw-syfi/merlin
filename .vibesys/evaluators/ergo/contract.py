@@ -58,10 +58,11 @@ GPU_POINTS = {
 }
 
 # InferenceX's golden acceptance lengths for this model and drafter (tokens per verify step, the bonus token included;
-# infx/golden_al_distribution/ergo-mxfp8__dspark__ergo-dspark__probabilistic-block.yaml at dc3e0018, thinking on, the
-# mode infx/srt_slurm/bind.py gives every AgentX run). A measure forces them, one per number of drafted tokens
+# infx/golden_al_distribution/ergo-mxfp8__dspark__ergo-dspark__probabilistic-default.yaml at dc3e0018: thinking on, the
+# mode infx/srt_slurm/bind.py gives every AgentX run; standard verification, which infx/srt_slurm/
+# synthetic_acceptance.py `verifier` gives every greedy drafter like this engine's). A measure forces them, one per number of drafted tokens
 # (acceptance.py), and scores 0 when an achieved length is off by more than GOLDEN_AL_TOLERANCE.
-GOLDEN_AL = {"1": 1.85, "2": 2.52, "3": 3.06, "4": 3.44, "5": 3.73, "6": 3.96, "7": 4.07, "8": 4.28}
+GOLDEN_AL = {"1": 1.84, "2": 2.5, "3": 3.01, "4": 3.37, "5": 3.65, "6": 3.88, "7": 4.03, "8": 4.06}
 GOLDEN_AL_TOLERANCE = 0.02
 DRAFT_WINDOW = 32768        # the drafter's own sliding_window (its config.json)
 

@@ -160,23 +160,23 @@ def acceptance_selftest():
         if edit:
             edit(after["spec"])
         return acceptance.forced(before, after, table, tol)
-    good = run({3: (1000, 2060, 3050), 6: (500, 1480, 1975)})
-    assert good["ok"] and abs(good["golden_acceptance_length"] - (3.06 * 1000 + 3.96 * 500) / 1500) < 1e-9, good
-    assert abs(good["mix"]["3"] - 2 / 3) < 1e-9 and good["by_draft_tokens"]["6"]["acceptance_length"] == 3.96, good
-    assert run({3: (1000, 2060, 3060)}, before=spec_answer("synthetic", {3: (10, 21, 31)}))["ok"]
+    good = run({3: (1000, 2010, 3000), 6: (500, 1440, 1935)})
+    assert good["ok"] and abs(good["golden_acceptance_length"] - (3.01 * 1000 + 3.88 * 500) / 1500) < 1e-9, good
+    assert abs(good["mix"]["3"] - 2 / 3) < 1e-9 and good["by_draft_tokens"]["6"]["acceptance_length"] == 3.88, good
+    assert run({3: (1000, 2010, 3010)}, before=spec_answer("synthetic", {3: (10, 21, 31)}))["ok"]
     bad = dict(
         above=run({3: (1000, 2200, 3200)}), below=run({3: (1000, 1900, 2900)}),
-        hidden_in_the_mix=run({3: (1000, 2200, 3200), 6: (1000, 2820, 3820)}),
-        real_mode=run({3: (1000, 2060, 3060)}, mode="real"), no_steps=run({}),
-        uncommitted=run({3: (1000, 2060, 2000)}), too_many=run({3: (1000, 2060, 3400)}),
+        hidden_in_the_mix=run({3: (1000, 2200, 3200), 6: (1000, 2690, 3690)}),
+        real_mode=run({3: (1000, 2010, 3010)}, mode="real"), no_steps=run({}),
+        uncommitted=run({3: (1000, 2010, 1950)}), too_many=run({3: (1000, 2010, 3400)}),
         beyond_the_draft=run({1: (1000, 1500, 2500)}), backwards=run({3: (5, 10, 15)}, before=spec_answer("synthetic", {3: (10, 21, 30)})),
-        total=run({3: (1000, 2060, 3060)}, edit=lambda s: s.update(verify_steps=900)),
-        drafted=run({3: (1000, 2060, 3060)}, edit=lambda s: s.update(drafted_tokens=6000)),
+        total=run({3: (1000, 2010, 3010)}, edit=lambda s: s.update(verify_steps=900)),
+        drafted=run({3: (1000, 2010, 3010)}, edit=lambda s: s.update(drafted_tokens=6000)),
         length_nine=run({9: (1000, 3000, 4000)}), absent=acceptance.forced({}, {}, table, tol))
     assert not any(r["ok"] or not r["reason"] for r in bad.values()), {k: r for k, r in bad.items() if r["ok"]}
     acceptance.delta(spec_answer("real", {}), spec_answer("real", {3: (10, 25, 35)}), "real")   # no length is imposed
     try:
-        acceptance.delta(zero, spec_answer("synthetic", {3: (100, 206, 306)}), "real")
+        acceptance.delta(zero, spec_answer("synthetic", {3: (100, 201, 301)}), "real")
     except AssertionError:
         pass
     else:

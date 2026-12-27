@@ -72,7 +72,14 @@ guesses synthetic text. For this drafter with thinking on (the mode of its Agent
 
 | Drafted tokens | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
 |---|---|---|---|---|---|---|---|---|
-| Tokens per verify step | 1.85 | 2.52 | 3.06 | 3.44 | 3.73 | 3.96 | 4.07 | 4.28 |
+| Tokens per verify step | 1.84 | 2.50 | 3.01 | 3.37 | 3.65 | 3.88 | 4.03 | 4.06 |
+
+Source: SemiAnalysisAI/InferenceX at `dc3e0018`, `inferencex-e2e/infx/golden_al_distribution/`
+`ergo-mxfp8__dspark__ergo-dspark__probabilistic-default.yaml`, `thinking_on`. This engine drafts greedily, and
+InferenceX's launcher counts a greedy drafter as standard verification (`infx/srt_slurm/synthetic_acceptance.py`,
+`verifier`), which selects this curve for Ergo (`identities.yaml`). Note: the published GPU points sample their drafts
+and verify by block, so theirs is the `probabilistic-block` curve, up to 5% higher (3.06 at 3 drafted tokens, 3.96 at 6,
+4.28 at 8). It does not apply here.
 
 The measure forces these numbers. The drafter and the verify forward still run for every step; only the accept decision
 is replaced. The check uses the engine's real, exact greedy acceptance. `CONTRACT-agentx.md` "Speculative decoding" has
@@ -135,14 +142,11 @@ retrieval at ~400k and ~900k tokens; deterministic; HTTP 400 "maximum context" o
 Compared with InferenceX's Ergo policy (`inferencex-e2e/docs/MODELS.md` in SemiAnalysisAI/InferenceX at `dc3e0018`) and
 its AgentX methodology page. Whether to close them is the user's decision; until then results carry these caveats.
 
-1. **Which acceptance curve.** The table above is the curve MODELS.md names for Ergo, collected with a sampling drafter
-   and block verification. This engine drafts greedily, and InferenceX's own launcher gives a greedy drafter the
-   standard curve instead: 3.01 at 3 drafted tokens and 3.88 at 6, so 1.6% and 2.0% lower.
-2. **Adaptive draft lengths.** The rules neither allow nor forbid them, and InferenceX forces no length on a run that
+1. **Adaptive draft lengths.** The rules neither allow nor forbid them, and InferenceX forces no length on a run that
    changes its draft length by load. This task holds each length to its own number and reports the mix.
-3. **Expert weights** "must match native MXFP4". The FP8 checkpoint re-encodes them: 123 of 126 expert tensors are
+2. **Expert weights** "must match native MXFP4". The FP8 checkpoint re-encodes them: 123 of 126 expert tensors are
    bit-exact, the other 3 within 3.2e-7 relative.
-4. **Tolerated errors.** InferenceX has no exemption for the 1-2 token replies described under "One sample".
+3. **Tolerated errors.** InferenceX has no exemption for the 1-2 token replies described under "One sample".
 
 ## Device work
 

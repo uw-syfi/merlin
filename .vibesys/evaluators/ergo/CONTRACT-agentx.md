@@ -82,7 +82,7 @@ how drafts are accepted when it launches the service:
 - `ERGO_DSPARK_ACCEPT=synthetic` (the measure): the drafter and the verify forward run as in the check, with the same
   shapes, for every step. Only the accept decision is replaced: a step commits its first `a` drafts and the target's
   token after them, and `a` is chosen so that the mean tokens per step meets `ERGO_DSPARK_AL_TABLE`
-  (`{"1": 1.85, "2": 2.52, "3": 3.06, "4": 3.44, "5": 3.73, "6": 3.96, "7": 4.07, "8": 4.28}`) for each number of
+  (`{"1": 1.84, "2": 2.5, "3": 3.01, "4": 3.37, "5": 3.65, "6": 3.88, "7": 4.03, "8": 4.06}`) for each number of
   drafted tokens on its own. A block with fewer drafts than usual counts under the number it really drafted.
 - Only `merlin/serving/ergo/dspark/accept.py` may read these two settings (checked in the source). Nothing else may
   behave differently between the modes: not the scheduler, the choice of draft length, the cache or the kernels.

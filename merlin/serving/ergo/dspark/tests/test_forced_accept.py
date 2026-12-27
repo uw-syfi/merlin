@@ -20,7 +20,7 @@ from merlin.serving.ergo.tests.test_spec_batch import run as run_batch
 
 from .test_dspark_pipeline import _mk, _prompt, drive
 
-TABLE = {1: 1.85, 2: 2.52, 3: 3.06, 6: 3.96}
+TABLE = {1: 1.84, 2: 2.5, 3: 3.01, 6: 3.88}
 
 
 def _synthetic(monkeypatch, table=None):
@@ -80,7 +80,7 @@ def _follows_target(prompt, out, blocks):
         assert out[j:j + k + 1] == (drafts[:k] + [toks[k]])[:len(out) - j]
 
 
-@pytest.mark.parametrize("al", [1.0, 2.4, 3.06, 4.0])
+@pytest.mark.parametrize("al", [1.0, 2.4, 3.01, 4.0])
 def test_pipelined_lone_request(monkeypatch, al):
     _synthetic(monkeypatch, {3: al})
     p, res = _prompt(1, 1300), {}

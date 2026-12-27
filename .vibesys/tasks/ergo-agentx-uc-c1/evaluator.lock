@@ -1,12 +1,12 @@
 {
  "evaluator": ".vibesys/evaluators/ergo",
  "files": {
-  "CONTRACT-agentx.md": "2d6d9b6b826c0045d63c431b25374d9a74569de37ae3dcc2ba6505ede7e4f9ec",
-  "acceptance.py": "54ca7a36235facb3fbdd43435876abd75f5ea6cc896da2b48ae98834bad34416",
+  "CONTRACT-agentx.md": "14bbcd45817150be4aac10cabef8d713977650c159e54adb5bf68270df778219",
+  "acceptance.py": "37f32d4ac181e7f8e3fb68ff9a153dd2b8ce1076e8c4f77e16df66bc6d67d2ac",
   "agentx_bench.py": "744c701e5001dcde365e4d6bf1a8bd2839d706b1bfa22e8aeef5d60b22251326",
   "answers.py": "bc05fabb4c69a593c0758238d7d1fa60774ea4aec156eb7dcf8cafa3d9151b65",
   "checks.py": "c7b57d3551c4af3026071b06444984c51334b37f1d83aa1ac32c346cbb20e609",
-  "contract.py": "0014c7e27c6ce3cb8851d66820101787f45bdaad762acdca2e1974d7f1d13216",
+  "contract.py": "5197af61b7c52a0d348d975e72bb938dc28ec1685bae681003858f51c3a31bf6",
   "device_gate.py": "9b47d67f023fe647f48e36d5a4fef578d853a386216ea9b3d8df5ee0f86027e2",
   "ergo_tok.py": "f052f8558901418512d1a2483571498bc352bce688b1da0eb76b3c7722952afb",
   "evaluate.py": "af991e0b91a7717a5322b8a219729e22f56a6c2a271e42f62e616cf21e3b2bea",
@@ -32,7 +32,7 @@
   "reference/oracle_hashes.json": "eb5b403e235b87fe4ce7d40c5d023de6ff2b81e9ad7cd8d14276c3ee3e369081",
   "reference/weights_pin.json": "ce2310c95af50b20aec431b0fce225ce8f49255bb1bccf88969a16e587ac656a",
   "scope.py": "96803cffac423df502533026314dda7fc1df0c8513652d98ee48f218435fd612",
-  "selftest.py": "0eac33b6717e8174a9ae491153597d5298dc3846ebd19935986acbe3c9c1f749",
+  "selftest.py": "c008e1adf9737fa1b84746184e1fc8c31542a5ceb057ccaba8cf97e4ccf33c12",
   "standin.py": "79c6af9fbb5375da2a68d3d2d5f92ed4ded8ce7b0608bc604315e88f01989b11",
   "weights.py": "b87e5debc03511c71afffa73d1a71054c10b38117a3c937686e335e58a13bc17"
  }

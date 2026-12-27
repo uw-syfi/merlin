@@ -2,7 +2,7 @@
 "Speculative decoding"). Pure functions around the service evaluate.py launches.
 
   env     ERGO_DSPARK_ACCEPT    "synthetic" (measure) or "real" (check)
-          ERGO_DSPARK_AL_TABLE  {"1": 1.85, ..., "8": 4.28}: tokens per verify step for each drafted length
+          ERGO_DSPARK_AL_TABLE  {"1": 1.84, ..., "8": 4.06}: tokens per verify step for each drafted length
   /state  spec = {accept_mode, verify_steps, drafted_tokens, accepted_tokens, committed_tokens, by_draft_tokens:
           {"<n>": {verify_steps, accepted_tokens, committed_tokens}}}, cumulative since launch. A verify step is one
           request's block in one model step; n is the number of tokens drafted for that block; accepted_tokens counts
