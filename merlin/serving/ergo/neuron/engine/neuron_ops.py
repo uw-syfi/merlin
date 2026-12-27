@@ -31,6 +31,7 @@ from dataclasses import replace
 
 import torch
 
+from . import host_tier
 from .batch import PAGE_TOKENS as PAGE, WINDOW, StepBatch
 
 ROW_BUCKETS = (8, 64, 256, 1024, 2048, 4096)
@@ -556,13 +557,15 @@ class HostArena:
 
     def __init__(self, per_page: list, buckets):
         self.per_page = per_page
-        page_bytes = sum(int(torch.Size(sh).numel()) * torch.empty(0, dtype=dt).element_size() for sh, dt in per_page)
+        page_bytes = self.page_bytes = sum(int(torch.Size(sh).numel()) * torch.empty(0, dtype=dt).element_size() for sh, dt in per_page)
         self.CH = max(1, KV_SLAB_CHUNK_BYTES // max(1, page_bytes))
         self.chunks: list = []
         self.slot: dict = {}
         self.free: list = []  # (a heap)
         self.next = 0
         self.hold: list | None = None  # slots released inside an open window (begin_window), freed at end_window
+        self.reserved = 0  # slots allocated at start-up (`reserve`); a chunk past them is counted in `grown`
+        self.grown, self.grown_s = 0, 0.0
         self.stage: dict = {}
         for nb in buckets:
             self.staging(nb)
@@ -573,9 +576,43 @@ class HostArena:
 
     def staging(self, nb: int):
         if nb not in self.stage:
-            self.stage[nb] = [self._u8(torch.empty((sh[0], nb * sh[1]) + tuple(sh[2:]), dtype=dt)).zero_().view(dt)
-                              for sh, dt in self.per_page]
+            self.stage[nb] = self._parts(host_tier.region(self.page_bytes * nb), nb)
         return self.stage[nb]
+
+    def _parts(self, buf, n: int) -> list:
+        """The parts [L, n * PAGE, ...] of n pages, one after the other in the uint8 buffer `buf`."""
+        out, o = [], 0
+        for sh, dt in self.per_page:
+            shape = (sh[0], n * sh[1]) + tuple(sh[2:])
+            nb = int(torch.Size(shape).numel()) * torch.empty(0, dtype=dt).element_size()
+            out.append(buf[o:o + nb].view(dt).reshape(shape))
+            o += nb
+        return out
+
+    def reserve(self, slots: int, cpus=()) -> int:
+        """Allocate and touch chunks for `slots` slots now (at start-up; the warm-up's own chunks go). -> bytes"""
+        assert not self.slot, "the host tier is reserved while it is empty"
+        self.chunks, self.free, self.next = [], [], 0
+        n, cb = -(-slots // self.CH), self.CH * self.page_bytes
+        buf = host_tier.region(n * cb, cpus)
+        self.chunks = [self._parts(buf[i * cb:(i + 1) * cb], self.CH) for i in range(n)]
+        self.reserved = n * self.CH
+        return n * cb
+
+    def _grow(self) -> None:
+        chunk, dt = host_tier.timed(host_tier.region, self.CH * self.page_bytes)
+        self.chunks.append(self._parts(chunk, self.CH))
+        if self.reserved:
+            self.grown += 1
+            self.grown_s += dt
+            import logging
+            logging.getLogger("ergo.service").warning(
+                "HOST TIER GREW while serving: chunk %d past the %d slots reserved at start-up, %.3f s", self.grown,
+                self.reserved, dt)
+
+    def full(self) -> bool:
+        """The next slot would grow a reserved arena, but slots released in the open window are waiting for its end."""
+        return bool(self.reserved and self.hold and not self.free and self.next >= len(self.chunks) * self.CH)
 
     def begin_window(self) -> None:
         self.hold = []
@@ -599,8 +636,7 @@ class HostArena:
         if s_ == self.next:
             self.next += 1
         while s_ // self.CH >= len(self.chunks):
-            self.chunks.append([self._u8(torch.empty((sh[0], self.CH * sh[1]) + tuple(sh[2:]), dtype=dt)).zero_().view(dt)
-                                for sh, dt in self.per_page])
+            self._grow()
         self.slot[hid] = s_
         return s_
 
@@ -1181,6 +1217,8 @@ class NeuronOps:
                     _, pool, page, hid = op
                     if page in targets.get(pool, ()):
                         flush()
+                    if arena(pool).full():  # (the window's end frees the slots it released)
+                        flush()
                     S.setdefault(pool, []).append((page, arena(pool).alloc(hid)))
                 elif op[0] == "fill":
                     _, pool, hid, page = op
@@ -1198,14 +1236,45 @@ class NeuronOps:
                     flush()
                     ring_sync(self, op, self.r_lsync)
             flush()
+            self._tier_report()
         finally:
             close()  # an error while planning (e.g. a fill of a hid that is not stored) also closes the windows
+
+    def host_tier_slots(self, prof) -> dict:
+        """{pool: slots a rank reserves} for a profile's host tier, {} without the slab tier. A DP group's tier holds at
+        most host_pages entries, host_local_pages of them local. Local entries stay on their group's ranks. Global ones
+        go to the ranks that own the page: 1/dp of every group's (half of that past the KV split), so about host_pages
+        slots at most; more only if one stripe holds more than its share (then the arena grows and /state says so)."""
+        if not KV_SLAB or not prof.host_pages:
+            return {}
+        return dict(g=prof.host_pages, l=prof.host_local_pages or prof.host_pages)
+
+    def host_tier_bytes(self, prof) -> int:
+        return sum(-(-n // self._arena(k).CH) * self._arena(k).CH * self._arena(k).page_bytes
+                   for k, n in self.host_tier_slots(prof).items())
+
+    def reserve_host_tier(self, prof, cpus=(), counts=None) -> None:
+        """Start-up: allocate and touch this rank's whole host tier. counts: a view of this rank's
+        host_tier.SLOTS values."""
+        out, s = host_tier.timed(lambda: [self._arena(k).reserve(n, cpus) for k, n in self.host_tier_slots(prof).items()])
+        self._tier_counts = counts
+        if counts is not None:
+            counts[0], counts[1] = sum(out), s
+
+    def _tier_report(self) -> None:
+        c, ar = self.__dict__.get("_tier_counts"), self.__dict__.get("_arenas", {})
+        if c is not None:
+            c[2], c[3] = sum(A.grown for A in ar.values()), sum(A.grown_s for A in ar.values())
+            for i, k in ((4, "g"), (5, "l")):
+                if k in ar:
+                    c[i] = ar[k].next
 
     def _slab_release(self, hid) -> None:
         for A in self.__dict__.get("_arenas", {}).values():
             if A.release(hid):
                 break
 
+    @torch.no_grad()  # as in ErgoEngine.forward: a region warmed in the other grad mode is traced again when served
     def warm_kvops(self) -> None:
         """ERGO_KV_SLAB: compile + load kv_pack/kv_unpack regions and touch staging slabs for every bucket, then
         run kv_slab_selfcheck to verify device byte-exact round trips."""
@@ -1283,6 +1352,7 @@ class NeuronOps:
         from libtorch_neuronx_lite.compile.native_backend import register
         return torch.compile(fn, backend=register(), fullgraph=True, dynamic=False)
 
+    @torch.no_grad()  # (as warm_kvops)
     def warm_lsync(self) -> None:
         """Compile + load the ring-sync region (one graph, LSYNC_PAGES padded): a no-op sync of scratch pages. Every
         rank calls it at the same point (a collective over attn_dp)."""

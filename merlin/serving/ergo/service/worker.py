@@ -46,7 +46,8 @@ def make_runner(prof: S.Profile, lay: LY.LayoutConfig, replica: int):
 
 SCHED_KNOBS = ("prefill_chunk", "max_decode_rows", "mixed", "prefill_every", "decode_target_ms", "sticky_tokens",
                "prefix_cache", "sp_prefill", "sp_oldest", "admit_skip_s", "admit_hit_first", "admit_dedup",
-               "sp_resume_min", "admit_age_s", "admit_age_hits", "prefill_seqs_per_group", "preempt_oop")
+               "admit_least_work", "sp_resume_min", "admit_age_s", "admit_age_hits", "prefill_seqs_per_group",
+               "preempt_oop")
 
 
 def apply_option(sched: Scheduler, runner, key: str, value) -> dict:
@@ -145,7 +146,8 @@ def serve(prof: S.Profile, replica: int, link: LeaderLink, parent_pid: int | Non
         now = time.monotonic()
         if now - last_stats > 1.0:
             last_stats = now
-            link.send(("stats", sched.state()))
+            extra = {k: getattr(runner, k)() for k in ("late_graphs", "host_tier") if hasattr(runner, k)}
+            link.send(("stats", {**sched.state(), **extra}))
 
 
 def main(argv=None) -> None:

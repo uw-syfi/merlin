@@ -26,6 +26,8 @@ class Profile:
     global_pages: int = 4096
     local_pages: int = 1024
     host_pages: int = 0  # host tier budget in pages (0 = off)
+    host_local_pages: int = 0  # at most this many of them for local windows (0 = no limit of their own). The slab tier
+    #                            reserves both at start-up: a local page is 3 MiB per rank, a global FP8 one 0.52 MiB
     max_seqs: int = 16  # live sequences per DP group
     # scheduler
     prefill_chunk: int = 2048  # prefill tokens per DP group per step
@@ -43,6 +45,7 @@ class Profile:
     preempt_oop: bool = True  # preempt and requeue on page-allocation failure
     admit_age_hits: bool = True  # preserve hit-first order among aged requests
     admit_hit_first: bool = False  # admit waiting cache hits (deepest first) before cold prompts
+    admit_least_work: bool = False  # with admit_hit_first: order by fewest uncached prompt tokens, not deepest hit
     sp_resume_min: int = 0  # > 0: run SP prefill for prefix-hit follow-ups with >= N uncached tokens
     sp_oldest: bool = False  # run SP prefill for the oldest prefilling request even when others wait
     # DSPARK speculative decoding
@@ -157,6 +160,7 @@ C32_GLOBAL_PAGES = hbm.fit_global_pages("C32", "fp8", C32_LOCAL_PAGES, C32_TRACK
 PROFILES["C32S16"] = replace(
     PROFILES["C32B8"], name="C32S16", max_seqs=16, local_pages=C32_LOCAL_PAGES, dspark_track_per_group=C32_TRACKS,
     global_pages=C32_GLOBAL_PAGES, dspark_batch_global_pages=C32_GLOBAL_PAGES,
+    host_pages=20000, host_local_pages=1260,  # 884 GiB of a 2 TB host, not 1,087; j1048's replay loses no fill
 )
 
 
@@ -175,16 +179,27 @@ def _env_set(env: str, **kv) -> str:
 
 # Default C32 = j1046 verified s16mixk (upstream fbdaee8) + #105 DP-local tracking fix: C32S16 (16 slots/group,
 # 256 local pages, 16 DP-local drafter slots/group) + ERGO_KV_SLAB=1 (windowed v3 on main, PR #98)
-# + THP_MEM_ALLOC_ENABLE=1 + dspark_adaptive (n=3/n=6 mix) + ERGO_CP_SHARED_S=7 + ERGO_CP_FLAT_BANKS=2 +
+# + dspark_adaptive (n=3/n=6 mix) + ERGO_CP_SHARED_S=7 + ERGO_CP_FLAT_BANKS=2 +
 # local_attn=nkiv. Verified j1046 (fr A=0/B=2/C=22, needles PASS, 159 warmed graphs, 0 on-demand, 192 NKIV ACTIVE /
 # 0 FALLBACK, slab self-check PASS, band-2 hour est. 23.027 GiB vs 23.44 bar); 1-hour AgentX anchor j1048 scored
 # 1,414.2 tok/s/chip (pre-slab-v3 LIFO flush fix and pre-pg=16 tracking fix).
 _S16 = PROFILES["C32S16"]
 PROFILES["C32"] = replace(
     _S16, name="C32", dspark_adaptive=True,
-    env=_env_set(_S16.env, ERGO_KV_SLAB=1, THP_MEM_ALLOC_ENABLE=1, ERGO_DSPARK_ADAPTIVE=1),
+    env=_env_set(_S16.env, ERGO_KV_SLAB=1, ERGO_DSPARK_ADAPTIVE=1),
     dspark_batch_env=_env_set(_S16.dspark_batch_env, ERGO_CP_SHARED_S=7, ERGO_CP_FLAT_BANKS=2),
     engine_options=_env_set(_S16.engine_options, local_attn="nkiv"),
+)
+
+# C32 with 4 requests at a time per group: the drafter rings and local pages this frees become global pages. Each
+# request decodes faster and longer sessions stay cached, but more requests wait for a slot. So the shortest prefill
+# goes first, and a request that has waited 15 minutes goes before all younger ones. Not the default.
+C32S4_LOCAL_PAGES, C32S4_SLOTS = 256, 4
+C32S4_GLOBAL_PAGES = hbm.fit_global_pages("C32", "fp8", C32S4_LOCAL_PAGES, C32S4_SLOTS, C32_DRAFT_WINDOW)
+PROFILES["C32S4"] = replace(
+    PROFILES["C32"], name="C32S4", max_seqs=C32S4_SLOTS, dspark_track_per_group=C32S4_SLOTS, local_pages=C32S4_LOCAL_PAGES,
+    global_pages=C32S4_GLOBAL_PAGES, dspark_batch_global_pages=C32S4_GLOBAL_PAGES,
+    admit_least_work=True, admit_age_s=900.0, admit_age_hits=False,
 )
 
 

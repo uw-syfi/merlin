@@ -17,19 +17,37 @@ def _kv(name):
             int(env.get("ERGO_DSPARK_WINDOW", "32768")))
 
 
-@pytest.mark.parametrize("name,rest", [("C32", "C32"), ("C32S16", "C32"), ("C1", "C1")])
-def test_profile_fits_the_bar(name, rest):
+# The served page counts come from hbm.py's own sum, so these numbers are written out here and not taken from it: the
+# highest rank's peak in a one-hour run (GiB), that run's (global pages, local pages, tracks, drafter window), and what
+# the served programs hold on top of that run's (GiB: C32's drafter programs 0.143, fp32 prefill scratch 0.0625).
+MEASURED = {
+    "C32": (23.426, (9655, 256, 10, 4096), 0.143 + 0.0625),
+    "C1": (23.382, (1870, 64, 1, 32768), 0.0625),
+}
+
+
+def _peak(run, kv_dtype, pages, local, tracks, window):
+    """The run's peak moved to another KV configuration, in GiB."""
+    page = 16 * 2 * 128 * {"fp8": 128 + 4, "bf16": 256}[kv_dtype]
+    size = lambda p, l, t, w: p * page + l * 48 * 2 * 128 * 256 + t * 5 * 2 * 256 * (w + 128)  # noqa: E731
+    peak, ran, programs = MEASURED[run]
+    return peak + programs + (size(pages, local, tracks, window) - size(*ran)) / 2**30
+
+
+@pytest.mark.parametrize("name,run", [("C32", "C32"), ("C32S16", "C32"), ("C32S4", "C32"), ("C1", "C1")])
+def test_profile_fits_the_bar(name, run):
     from merlin.serving.ergo.neuron.engine.layout import PRESETS
 
-    kv = _kv(name)
-    assert kv[0] == (PRESETS[S.get(name).layout].global_kv_dtype or "bf16")
-    peak = hbm.peak_gib(rest, *kv)
-    print(name, kv, round(peak, 3))
-    assert peak <= hbm.BAR_GIB, (name, kv, peak)
+    dt, pages, *rest = _kv(name)
+    assert dt == (PRESETS[S.get(name).layout].global_kv_dtype or "bf16")
+    assert _peak(run, dt, pages, *rest) <= 23.44, (name, pages)
+    # The bound is sharp: 0.05 GiB of further pages does not fit.
+    assert _peak(run, dt, pages + int(0.05 * 2**30 / hbm.GLOBAL_PAGE[dt]), *rest) > 23.44
 
 
-def test_c32_page_count_is_the_largest_that_fits():
-    dt, pages, local, tracks, window = _kv("C32")
+@pytest.mark.parametrize("name", ["C32", "C32S4"])
+def test_c32_page_count_is_the_largest_that_fits(name):
+    dt, pages, local, tracks, window = _kv(name)
     room = hbm.BAR_GIB - hbm.SPREAD_GIB
     assert hbm.peak_gib("C32", dt, pages, local, tracks, window) <= room
     assert hbm.peak_gib("C32", dt, pages + 1, local, tracks, window) > room
@@ -37,9 +55,10 @@ def test_c32_page_count_is_the_largest_that_fits():
     assert hbm.peak_gib("C32", dt, 9525, local, tracks, window) > hbm.BAR_GIB
 
 
-def test_c32_leaves_the_start_up_probe_its_margin():
+@pytest.mark.parametrize("name", ["C32", "C32S4"])
+def test_c32_leaves_the_start_up_probe_its_margin(name):
     """That launch held 23.322 GiB after warm-up at 9,525 pages, on its highest rank."""
-    dt, pages, local, tracks, window = _kv("C32")
+    dt, pages, local, tracks, window = _kv(name)
     failed = hbm.kv_bytes(dt, 9525, 256, 16, 4096)
     after_warmup = 23.322 + (hbm.kv_bytes(dt, pages, local, tracks, window) - failed) / hbm.GIB
     assert after_warmup + hbm.PROBE_GIB + hbm.SPREAD_GIB <= hbm.BAR_GIB, after_warmup

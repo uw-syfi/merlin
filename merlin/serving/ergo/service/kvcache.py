@@ -30,6 +30,7 @@ import heapq
 
 import hashlib
 import struct
+from collections import deque
 from dataclasses import dataclass, field
 
 from merlin.serving.ergo.neuron.engine.batch import PAGE_TOKENS as PAGE, RING_PAGES, WINDOW
@@ -152,7 +153,7 @@ class GlobalPool:
 
 class KVGroup:
     def __init__(self, global_pages: int, local_pages: int, host_pages: int = 0, prefix: bool = True,
-                 gpool: GlobalPool | None = None):
+                 gpool: GlobalPool | None = None, host_local: int = 0):
         self.n_g, self.n_l, self.prefix = global_pages, local_pages, prefix
         self.gpool = gpool or GlobalPool(global_pages, 1)
         self.gpool.groups.append(self)
@@ -171,6 +172,9 @@ class KVGroup:
         self.host: dict[bytes, Node] = {}  # host index
         self.host_cap = host_pages  # in pages (global page = 1, local page = 1; see Settings for bytes)
         self.host_used = 0
+        self.host_lcap = host_local or host_pages  # of them, for local windows
+        self.host_lids: set[int] = set()  # host ids that hold local pages
+        self.host_wins: deque = deque()  # (node, its host_window) in spill order, some stale (_host_local_room)
         self.host_free: list[int] = []
         self.host_next = 0
         self.host_heap: list = []  # (used, -depth, seq, used, node) of host entries, LRU first
@@ -303,8 +307,10 @@ class KVGroup:
 
     def _drop_window(self, n: Node, spill: bool) -> None:
         self.ver += 1  # (lookup memo: the tree / host tier / windows changed)
-        if spill and self.host_cap and self.host_window_room(len(n.window)):
+        if spill and self.host_cap and self._host_local_room(len(n.window)) and self.host_window_room(len(n.window)):
             ids = [self._host_alloc() for _ in n.window]
+            self.host_lids.update(ids)
+            self.host_wins.append((n, ids))
             for p, hid in zip(n.window, ids):
                 self._op(("spill", "l", p, hid))
             n.host_window = ids
@@ -314,6 +320,25 @@ class KVGroup:
             self.decref_l(p)
         n.window = None
         self.stats["window_drops"] += 1
+
+    def _host_local_room(self, k: int) -> bool:
+        """Forget the windows that were spilled first until k more local pages fit under host_lcap. Never one of the
+        path being taken now (its stamp is the clock)."""
+        hold = []
+        while len(self.host_lids) + k > self.host_lcap and self.host_wins:
+            n, ids = self.host_wins.popleft()
+            if n.host_window is not ids:
+                continue  # stale: filled back or forgotten
+            if n.used == self.clock:
+                hold.append((n, ids))
+                continue
+            n.host_window = None
+            for hid in ids:
+                self._host_release(hid)
+        self.host_wins.extendleft(reversed(hold))
+        if len(self.host_wins) > 4 * self.host_lcap + 1024:  # drop stale entries
+            self.host_wins = deque(e for e in self.host_wins if e[0].host_window is e[1])
+        return len(self.host_lids) + k <= self.host_lcap
 
     def host_window_room(self, k: int) -> bool:
         return self.host_used + k <= self.host_cap
@@ -355,6 +380,7 @@ class KVGroup:
 
     def _host_release(self, hid: int) -> None:
         self.host_used -= 1
+        self.host_lids.discard(hid)
         self.host_free.append(hid)
         self._op(("hfree", hid))
 

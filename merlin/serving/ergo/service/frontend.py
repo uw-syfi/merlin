@@ -268,6 +268,9 @@ class Service:
                     req.q.put_nowait(None)
                     self._release(rid)
         elif kind == "stats":
+            late = msg[1].get("late_graphs") or {}
+            if late.get("ranks") and late != rep.stats.get("late_graphs"):
+                log.warning("replica %d: graphs traced after the warm-up: %s", rep.index, late)
             rep.stats = msg[1]
         elif kind == "setok":
             fut = self.admin_waits.pop(msg[1], None)

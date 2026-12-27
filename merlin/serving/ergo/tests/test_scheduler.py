@@ -311,7 +311,7 @@ def test_c32b8_is_the_e4m1_bundle():
 
 def test_c32_is_the_c32s16_switch():
     """j1046 / fbdaee8 + #105: default C32 is s16mixk = C32S16 (16 slots/group, 256 local pages, 16 DP-local drafter
-    slots/group, 6,943 global pages) + ERGO_KV_SLAB=1 + THP_MEM_ALLOC_ENABLE=1 + dspark_adaptive (n=3/n=6 mix) +
+    slots/group, 6,943 global pages) + ERGO_KV_SLAB=1 + dspark_adaptive (n=3/n=6 mix) +
     ERGO_CP_SHARED_S=7 + ERGO_CP_FLAT_BANKS=2 + local_attn=nkiv, differing from C32S16 only in those fields."""
     from dataclasses import fields
     from merlin.serving.ergo.service.spec_batch import BatchSpecScheduler
@@ -323,14 +323,14 @@ def test_c32_is_the_c32s16_switch():
     )
     assert p.dspark_track_per_group >= p.max_seqs and env["ERGO_DSPARK_TRACK_PER_GROUP"] == "16"
     assert p.dspark_adaptive and env["ERGO_DSPARK_ADAPTIVE"] == "1"
-    assert env["ERGO_KV_SLAB"] == "1" and env["THP_MEM_ALLOC_ENABLE"] == "1"
+    assert env["ERGO_KV_SLAB"] == "1" and "THP_MEM_ALLOC_ENABLE" not in env
     assert env["ERGO_CP_SHARED_S"] == "7" and env["ERGO_CP_FLAT_BANKS"] == "2"
     opts = dict(o.split("=", 1) for o in p.engine_options.split(";"))
     s16_opts = dict(o.split("=", 1) for o in s16.engine_options.split(";"))
     assert opts["local_attn"] == "nkiv" and s16_opts["local_attn"] == "torch"
     assert {k: v for k, v in opts.items() if k != "local_attn"} == {k: v for k, v in s16_opts.items() if k != "local_attn"}
     e16 = _env("C32S16")
-    assert {k: v for k, v in env.items() if k not in ("ERGO_KV_SLAB", "THP_MEM_ALLOC_ENABLE", "ERGO_DSPARK_ADAPTIVE",
+    assert {k: v for k, v in env.items() if k not in ("ERGO_KV_SLAB", "ERGO_DSPARK_ADAPTIVE",
                                                      "ERGO_CP_SHARED_S", "ERGO_CP_FLAT_BANKS")} == \
         {k: v for k, v in e16.items() if k != "ERGO_CP_SHARED_S"}
     diff = {x.name for x in fields(a) if getattr(a, x.name) != getattr(s16, x.name)}
@@ -402,6 +402,34 @@ def test_admit_age_bounds_starvation():
         sched.add(2, base + [5, 6, 7], 2, True)   # newer, cached prefix
         b = sched.schedule()
         assert b.seqs[0].rid == (1 if age else 2), (age, b.seqs[0].rid)
+
+
+@pytest.mark.parametrize("name", ["C32", "C32S4"])
+def test_admit_least_work_caps_the_wait(name):
+    """C32S4's admission: the request with the fewest uncached tokens goes first, not the deepest hit, and one that has
+    waited admit_age_s goes before every younger one, oldest first. C32 keeps the deepest hit first at any age."""
+    served = S.get(name)
+    prof = replace(S.PROFILES["STUB"], max_seqs=1, prefill_chunk=512, admit_hit_first=True,
+                   **{k: getattr(served, k) for k in ("admit_least_work", "admit_age_s", "admit_age_hits")})
+    sched, runner = mk(prof, groups=1)
+    clock = [0.0]
+    sched._clock = lambda: clock[0]
+    base, short, big = (prompts(1, seed=s, lo=n, hi=n + 1)[0] for s, n in ((21, 900), (22, 200), (23, 1200)))
+    sched.add(0, base, 2, True)
+    run(sched, runner)  # base's prompt is now cached
+    sched.add(1, big, 2, True)  # cold, the most work
+    clock[0] = 10.0
+    sched.add(2, base + big[:600], 2, True)  # a deep hit with 600 or more tokens to prefill
+    sched.add(3, short, 2, True)  # cold, the least work
+
+    def order():
+        sched._hit_order()  # what admit() sorts by, without admitting
+        return [r.rid for r in sched.waiting]
+
+    least = name == "C32S4"
+    assert order() == ([3, 2, 1] if least else [2, 1, 3])
+    clock[0] = 905.0  # request 1 has waited over 15 minutes, the others not
+    assert sched.schedule().seqs[0].rid == (1 if least else 2)
 
 
 def test_admit_age_keeps_hit_order():

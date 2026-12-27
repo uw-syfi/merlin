@@ -124,7 +124,7 @@ class Scheduler:
             self.smap = StripeMap(groups, gp, cp // groups, split_from, split_rep)
             self.gpool = GlobalPool(gp, smap=self.smap)
             self.nk = self.smap.nkeys
-        self.kv = [KVGroup(gp, lp, hp, prefix=prof.prefix_cache, gpool=self.gpool) for _ in range(groups)]
+        self.kv = [KVGroup(gp, lp, hp, prefix=prof.prefix_cache, gpool=self.gpool, host_local=prof.host_local_pages) for _ in range(groups)]
         if cp > 1:
             shared: list = []
             for g, kv in enumerate(self.kv):
@@ -275,14 +275,17 @@ class Scheduler:
     def _hit_order(self) -> None:
         """admit_hit_first: waiting requests with a cached prefix (device or host tier) first, deepest first, FIFO
         among equals - admitted before cold prompts evict the pages they would reuse (C32 warm-up: the harness primes
-        a round of sessions, then the next turns all at once; FIFO re-prefilled 28 of 31 cached contexts, j372)."""
+        a round of sessions, then the next turns all at once; FIFO re-prefilled 28 of 31 cached contexts, j372).
+        admit_least_work: fewest uncached tokens first instead. Deepest first makes a short cold prompt wait behind
+        every long session, however much that session still has to prefill."""
         for r in self.waiting:
             if self.step_no - r.hit_step >= 16:
                 if r.hashes is None:
                     r.hashes = chain_hashes(r.prompt, r.L // PAGE, r.salt) if self.prof.prefix_cache else []
                 r.hit_depth = max(self._lookup(r, g).depth for g in range(self.groups))
                 r.hit_step = self.step_no
-        self.waiting = deque(sorted(self.waiting, key=lambda q: -q.hit_depth))
+        least = self.prof.admit_least_work
+        self.waiting = deque(sorted(self.waiting, key=lambda q: q.L - q.hit_depth * PAGE if least else -q.hit_depth))
 
     def _dup_of_prefilling(self, r: Request) -> bool:
         """admit_dedup: r's prompt starts with the whole prompt of a request still prefilling (a duplicate or a
