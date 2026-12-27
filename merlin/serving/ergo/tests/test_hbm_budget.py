@@ -14,7 +14,7 @@ def _kv(name):
     env = dict(i.split("=", 1) for i in filter(None, p.env.split(";")))
     batched = p.dspark_batch > 0
     return ("fp8" if batched else "bf16", p.global_pages, p.local_pages, p.dspark_track_per_group if batched else 1,
-            int(env.get("ERGO_DSPARK_WINDOW", "4096")))
+            int(env.get("ERGO_DSPARK_WINDOW", "32768")))
 
 
 @pytest.mark.parametrize("name,rest", [("C32", "C32"), ("C32S16", "C32"), ("C1", "C1")])

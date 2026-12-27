@@ -41,12 +41,12 @@ def kv_bytes(kv_dtype: str, global_pages: int, local_pages: int, tracks: int, wi
 
 # Served peak (GiB, highest rank) of a measured configuration, and that configuration's (KV dtype, global pages, local
 # pages, tracks, window).
-# C32: one AgentX hour, 23.426 GiB, with the drafter's ring attention as one NKI kernel. This tree builds it from torch
-# einsums: DMA rings 0.39 -> 0.73 GiB and code 0.14 -> 0.28 GiB per rank after the same warm-up, +0.472 GiB in all. Six
-# drafter programs of 51 MiB each make up most of it.
+# C32: one AgentX hour, 23.426 GiB, with the drafter's ring attention as an NKI kernel for a 4,096-token window. A later
+# launch with torch einsums there held 0.472 GiB more programs after the same warm-up. The kernel at 32,768 tokens takes
+# back 56.2 MiB (code and DMA rings of both cores, compiled sizes) in each of the drafter's six programs.
 # Both: the prefill MoE accumulates in fp32. Its largest region (full rows, 1,024 per group) needs 498 MiB of scratch
 # instead of 430, and the scratchpad all programs share goes from 448 to 512 MiB.
-C32_PROGRAMS_GIB = 0.472
+C32_PROGRAMS_GIB = 0.472 - 6 * 56.2 / 1024
 FP32_SCRATCH_GIB = 0.0625
 DRAFT_MLP_SHARDS = 16  # attn_tp; the measured C32 hour had them over all 64 ranks
 C32_DRAFT_MLP_GIB = (draft_mlp_bytes(DRAFT_MLP_SHARDS) - draft_mlp_bytes(64)) / GIB

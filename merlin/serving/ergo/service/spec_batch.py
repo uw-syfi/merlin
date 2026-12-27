@@ -30,10 +30,10 @@ from .scheduler import Scheduler
 
 
 def draft_window() -> int:
-    """The batched drafter's ring window (ERGO_DSPARK_WINDOW, default 4096). Early prefill rows ending
+    """The batched drafter's ring window (ERGO_DSPARK_WINDOW, default 32768: as the drafter ships). Early prefill rows ending
     before `L - window - PAGE` fall outside every future draft window and skip target-layer captures."""
     try:
-        return max(0, int(os.environ.get("ERGO_DSPARK_WINDOW", "4096") or 0))
+        return max(0, int(os.environ.get("ERGO_DSPARK_WINDOW", "32768") or 0))
     except ValueError:
         return 0
 

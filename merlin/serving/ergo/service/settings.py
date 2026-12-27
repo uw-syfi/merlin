@@ -152,7 +152,7 @@ PROFILES["C32B8"] = replace(
 # C32S16 (3fbd8a1 + #105): 16 sequence slots/group + 256 local pages + 16 DP-local drafter slots/group
 # (dspark_track_per_group=16 >= max_seqs so 0% of active sequences fall back to untracked plain decode; j1048 had
 # 8.3% untracked rows at pg=10). The global pages are what fits under the HBM bar at the serving peak (hbm.py).
-C32_LOCAL_PAGES, C32_TRACKS, C32_DRAFT_WINDOW = 256, 16, 4096
+C32_LOCAL_PAGES, C32_TRACKS, C32_DRAFT_WINDOW = 256, 16, 32768
 C32_GLOBAL_PAGES = hbm.fit_global_pages("C32", "fp8", C32_LOCAL_PAGES, C32_TRACKS, C32_DRAFT_WINDOW)
 PROFILES["C32S16"] = replace(
     PROFILES["C32B8"], name="C32S16", max_seqs=16, local_pages=C32_LOCAL_PAGES, dspark_track_per_group=C32_TRACKS,
