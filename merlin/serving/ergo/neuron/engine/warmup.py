@@ -777,6 +777,17 @@ def headroom_probe(engine, cases: list[dict], groups: int, global_pages: int, lo
     return out
 
 
+def forget_traced_steps(ops) -> None:
+    """Between phase A and phase B: the drafter starts empty on every rank. Phase A traced other cases on each rank, and
+    a traced step tracks its requests like a real one. The drafter picks its regions from that state (dspark/switch.py:
+    a tracked request's lone step first launches the ring broadcast), so without this the ranks load different NEFFs and
+    wait for each other's communicators for ever (ergo-agentx-uc-c1 j13)."""
+    d = getattr(ops, "dspark", None)
+    if hasattr(d, "reset"):
+        ops.ring_out = None  # (a traced launch's placeholder: nothing is queued on the rings)
+        d.reset()
+
+
 def run_warmup(engine, cases: list[dict], rank: int = 0, world: int = 1, groups: int = 1, global_pages: int = 64,
                local_pages: int = 64, precompile: bool = True, log=print, barrier=None, progress=None,
                max_context: int = 0, chunk: int = 1024) -> dict:
@@ -797,6 +808,7 @@ def run_warmup(engine, cases: list[dict], rank: int = 0, world: int = 1, groups:
         errs = []
         with _precompile_scope(True) as on, torch.no_grad():
             for j, c in enumerate(mine):
+                log(f"warmup A {c['label']}: start")
                 tok = LABEL.set("A:" + c["label"])
                 t = time.perf_counter()
                 try:
@@ -806,6 +818,7 @@ def run_warmup(engine, cases: list[dict], rank: int = 0, world: int = 1, groups:
                 finally:
                     LABEL.reset(tok)
                 log(f"warmup A {c['label']}: traced in {time.perf_counter() - t:.1f} s")
+            log("warmup A: waiting for the compiler")
             t_wait = time.perf_counter()
         rep["phase_a_wait_s"] = round(time.perf_counter() - t_wait, 2)  # the scope exit waits for every compile
         return on, errs
@@ -813,6 +826,7 @@ def run_warmup(engine, cases: list[dict], rank: int = 0, world: int = 1, groups:
         rep["precompile_scope"], errs, rep["precompile_retries"] = _precompile(phase_a, log)
     rep["phase_a_s"] = round(time.perf_counter() - t0, 2)
     rep["phase_a_errors"] = errs
+    forget_traced_steps(ops)
     if barrier is not None:
         t = time.perf_counter()
         barrier()
@@ -820,6 +834,7 @@ def run_warmup(engine, cases: list[dict], rank: int = 0, world: int = 1, groups:
     t1 = time.perf_counter()
     per_case = []
     for j, c in enumerate(cases):
+        log(f"warmup B {c['label']}: start ({j + 1} of {len(cases)})")
         tok = LABEL.set("B:" + c["label"])
         t = time.perf_counter()
         _forward_case(engine, c, 20_000 + 2 * j, groups, global_pages, local_pages, cp)
@@ -832,6 +847,7 @@ def run_warmup(engine, cases: list[dict], rank: int = 0, world: int = 1, groups:
         log(f"warmup B {c['label']}: first {dt:.2f} s, then {warm * 1e3:.1f} ms")
         if progress:
             progress(j + 1, len(cases), c["label"])
+    log("warmup B: ring broadcast, host tier, headroom")
     if hasattr(getattr(ops, "dspark", None), "warm_rings"):  # C1's ring broadcast (dspark/switch.py)
         ops.dspark.warm_rings()
     if hasattr(ops, "warm_kvops"):  # the host tier's staging slabs and programs stay: before the headroom probe, so that
