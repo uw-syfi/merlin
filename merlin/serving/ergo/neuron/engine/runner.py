@@ -68,7 +68,9 @@ class NeuronRunner(ModelRunner):
             s.bind(("127.0.0.1", 0))
             self.port = s.getsockname()[1]
         ctx = mp.get_context("spawn")
-        self.peers = [ctx.Process(target=_peer_main, args=(r, self.cores, self.port, prof, layout), daemon=True)
+        from .host_tier import SLOTS
+        self.tier = ctx.RawArray("d", SLOTS * W)  # the host tier's counters, written by every rank
+        self.peers = [ctx.Process(target=_peer_main, args=(r, self.cores, self.port, prof, layout, self.tier), daemon=True)
                       for r in range(1, W)]
         for p in self.peers:
             p.start()
@@ -146,9 +148,11 @@ class NeuronRunner(ModelRunner):
                            groups=self.layout.attn_dp)
         log.info("warm-up plan: %d cases (cap %d; beyond the cap, compiled on first use: %s)", len(cases),
                  summ["cap"], summ["capped"][:20])
+        self._check_host_tier()  # (now, not after minutes of compiling)
         dist.broadcast_object_list([("warmup", cases)], src=0)
         t = time.time()
         _run_warmup(self.engine, cases, 0, self.layout, self.prof, progress)
+        self._reserve_host_tier(log)  # (after the warm-up: its compiler processes need host memory too)
         # begin() logs any step outside the warmed region graphs (on-demand compile)
         self.engine.ops.warm_keys = {x for c in cases for x in c.get("parts", [c["key"]])}
         try:  # NEFF bytes on rank 0's core: model_code (+ scratch) after the warm-up
@@ -160,6 +164,40 @@ class NeuronRunner(ModelRunner):
                                                                   "model_shared_scratchpad", "dma_rings")})
         except Exception as e:  # noqa: BLE001
             log.info("warm-up done: %d cases in %.0f s (HBM readout: %r)", len(cases), time.time() - t, e)
+
+    def _check_host_tier(self) -> int:
+        """-> MemAvailable, 0 without a slab tier. RuntimeError when the tier of all ranks does not fit."""
+        from . import host_tier
+
+        ops = self.engine.ops
+        need = ops.host_tier_bytes(self.prof) * self.layout.world if hasattr(ops, "host_tier_bytes") else 0
+        have = host_tier.mem_available() if need else 0
+        if need:
+            host_tier.check_fits(need, have)
+        return have
+
+    def _reserve_host_tier(self, log) -> None:
+        """Every rank allocates and touches its host tier at once, if they all fit (host_tier.py)."""
+        import torch.distributed as dist
+
+        from . import host_tier
+
+        before = self._check_host_tier()
+        if not before:
+            return
+        msg = ("host_tier", host_tier.core_nodes(log.warning))
+        dist.broadcast_object_list([msg], src=0)
+        _reserve_rank_tier(self.engine, self.prof, 0, self.cores, msg[1], self.tier)
+        s = host_tier.summary(self.tier)
+        log.info("host tier: %.1f GiB on %d ranks (slots per rank %s) allocated and touched in %.1f s; MemAvailable %.0f -> "
+                 "%.0f GiB", s["reserved_gib"], self.layout.world, self.engine.ops.host_tier_slots(self.prof), s["touch_s"],
+                 before / host_tier.GIB, host_tier.mem_available() / host_tier.GIB)
+
+    def host_tier(self) -> dict:
+        """The host tier's counters over all ranks (host_tier.summary; in /state)."""
+        from .host_tier import summary
+
+        return summary(self.tier)
 
     def reset(self) -> None:
         import torch.distributed as dist
@@ -288,7 +326,17 @@ def build_rank_engine(rank: int, layout: LayoutConfig, prof, device):
     return eng, cap
 
 
-def _peer_main(rank: int, cores: list, port: int, prof, layout: LayoutConfig) -> None:
+def _reserve_rank_tier(eng, prof, rank: int, cores: list, nodes: dict, tier) -> None:
+    import torch
+    import torch.distributed as dist
+
+    from .host_tier import SLOTS
+
+    eng.ops.reserve_host_tier(prof, nodes.get(cores[rank], ()), memoryview(tier).cast("B").cast("d")[rank * SLOTS:(rank + 1) * SLOTS])
+    dist.all_reduce(torch.zeros(1))  # (rank 0 reports when all are done)
+
+
+def _peer_main(rank: int, cores: list, port: int, prof, layout: LayoutConfig, tier) -> None:
     import torch.distributed as dist
 
     eng, _ = _rank_setup(rank, cores, port, prof, layout)
@@ -307,6 +355,8 @@ def _peer_main(rank: int, cores: list, port: int, prof, layout: LayoutConfig) ->
         elif obj[0][0] == "reset":
             eng.ops.reset()
             last = None
+        elif obj[0][0] == "host_tier":
+            _reserve_rank_tier(eng, prof, rank, cores, obj[0][1], tier)
         elif obj[0][0] == "warmup":
             _run_warmup(eng, obj[0][1], rank, layout, prof, None)
         else:  # ("step", StepBatch, pipelined)

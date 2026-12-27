@@ -311,7 +311,7 @@ def test_c32b8_is_the_e4m1_bundle():
 
 def test_c32_is_the_c32s16_switch():
     """j1046 / fbdaee8 + #105: default C32 is s16mixk = C32S16 (16 slots/group, 256 local pages, 16 DP-local drafter
-    slots/group, 6,943 global pages) + ERGO_KV_SLAB=1 + THP_MEM_ALLOC_ENABLE=1 + dspark_adaptive (n=3/n=6 mix) +
+    slots/group, 6,943 global pages) + ERGO_KV_SLAB=1 + dspark_adaptive (n=3/n=6 mix) +
     ERGO_CP_SHARED_S=7 + ERGO_CP_FLAT_BANKS=2 + local_attn=nkiv, differing from C32S16 only in those fields."""
     from dataclasses import fields
     from merlin.serving.ergo.service.spec_batch import BatchSpecScheduler
@@ -323,14 +323,14 @@ def test_c32_is_the_c32s16_switch():
     )
     assert p.dspark_track_per_group >= p.max_seqs and env["ERGO_DSPARK_TRACK_PER_GROUP"] == "16"
     assert p.dspark_adaptive and env["ERGO_DSPARK_ADAPTIVE"] == "1"
-    assert env["ERGO_KV_SLAB"] == "1" and env["THP_MEM_ALLOC_ENABLE"] == "1"
+    assert env["ERGO_KV_SLAB"] == "1" and "THP_MEM_ALLOC_ENABLE" not in env
     assert env["ERGO_CP_SHARED_S"] == "7" and env["ERGO_CP_FLAT_BANKS"] == "2"
     opts = dict(o.split("=", 1) for o in p.engine_options.split(";"))
     s16_opts = dict(o.split("=", 1) for o in s16.engine_options.split(";"))
     assert opts["local_attn"] == "nkiv" and s16_opts["local_attn"] == "torch"
     assert {k: v for k, v in opts.items() if k != "local_attn"} == {k: v for k, v in s16_opts.items() if k != "local_attn"}
     e16 = _env("C32S16")
-    assert {k: v for k, v in env.items() if k not in ("ERGO_KV_SLAB", "THP_MEM_ALLOC_ENABLE", "ERGO_DSPARK_ADAPTIVE",
+    assert {k: v for k, v in env.items() if k not in ("ERGO_KV_SLAB", "ERGO_DSPARK_ADAPTIVE",
                                                      "ERGO_CP_SHARED_S", "ERGO_CP_FLAT_BANKS")} == \
         {k: v for k, v in e16.items() if k != "ERGO_CP_SHARED_S"}
     diff = {x.name for x in fields(a) if getattr(a, x.name) != getattr(s16, x.name)}
