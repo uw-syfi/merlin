@@ -1206,6 +1206,7 @@ class NeuronOps:
             if A.release(hid):
                 break
 
+    @torch.no_grad()  # as in ErgoEngine.forward: a region warmed in the other grad mode is traced again when served
     def warm_kvops(self) -> None:
         """ERGO_KV_SLAB: compile + load kv_pack/kv_unpack regions and touch staging slabs for every bucket, then
         run kv_slab_selfcheck to verify device byte-exact round trips."""
@@ -1283,6 +1284,7 @@ class NeuronOps:
         from libtorch_neuronx_lite.compile.native_backend import register
         return torch.compile(fn, backend=register(), fullgraph=True, dynamic=False)
 
+    @torch.no_grad()  # (as warm_kvops)
     def warm_lsync(self) -> None:
         """Compile + load the ring-sync region (one graph, LSYNC_PAGES padded): a no-op sync of scratch pages. Every
         rank calls it at the same point (a collective over attn_dp)."""

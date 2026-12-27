@@ -68,7 +68,9 @@ class NeuronRunner(ModelRunner):
             s.bind(("127.0.0.1", 0))
             self.port = s.getsockname()[1]
         ctx = mp.get_context("spawn")
-        self.peers = [ctx.Process(target=_peer_main, args=(r, self.cores, self.port, prof, layout), daemon=True)
+        from .late_graphs import SLOTS
+        self.late = ctx.RawArray("d", SLOTS * W)  # graphs traced after the warm-up, counted by every rank
+        self.peers = [ctx.Process(target=_peer_main, args=(r, self.cores, self.port, prof, layout, self.late), daemon=True)
                       for r in range(1, W)]
         for p in self.peers:
             p.start()
@@ -148,7 +150,7 @@ class NeuronRunner(ModelRunner):
                  summ["cap"], summ["capped"][:20])
         dist.broadcast_object_list([("warmup", cases)], src=0)
         t = time.time()
-        _run_warmup(self.engine, cases, 0, self.layout, self.prof, progress)
+        _run_warmup(self.engine, cases, 0, self.layout, self.prof, progress, self.late)
         # begin() logs any step outside the warmed region graphs (on-demand compile)
         self.engine.ops.warm_keys = {x for c in cases for x in c.get("parts", [c["key"]])}
         try:  # NEFF bytes on rank 0's core: model_code (+ scratch) after the warm-up
@@ -160,6 +162,12 @@ class NeuronRunner(ModelRunner):
                                                                   "model_shared_scratchpad", "dma_rings")})
         except Exception as e:  # noqa: BLE001
             log.info("warm-up done: %d cases in %.0f s (HBM readout: %r)", len(cases), time.time() - t, e)
+
+    def late_graphs(self) -> dict:
+        """Graphs traced after the warm-up, over all ranks (late_graphs.summary; in /state)."""
+        from .late_graphs import summary
+
+        return summary(self.late)
 
     def reset(self) -> None:
         import torch.distributed as dist
@@ -288,7 +296,7 @@ def build_rank_engine(rank: int, layout: LayoutConfig, prof, device):
     return eng, cap
 
 
-def _peer_main(rank: int, cores: list, port: int, prof, layout: LayoutConfig) -> None:
+def _peer_main(rank: int, cores: list, port: int, prof, layout: LayoutConfig, late) -> None:
     import torch.distributed as dist
 
     eng, _ = _rank_setup(rank, cores, port, prof, layout)
@@ -308,7 +316,7 @@ def _peer_main(rank: int, cores: list, port: int, prof, layout: LayoutConfig) ->
             eng.ops.reset()
             last = None
         elif obj[0][0] == "warmup":
-            _run_warmup(eng, obj[0][1], rank, layout, prof, None)
+            _run_warmup(eng, obj[0][1], rank, layout, prof, None, late)
         else:  # ("step", StepBatch, pipelined)
             b = obj[0][1]
             td = _time.time()
@@ -333,18 +341,20 @@ def _warmup_max_ctx(prof) -> int:
     return min(prof.max_context, int(os.environ.get("ERGO_WARMUP_MAX_CTX", "16384")))
 
 
-def _run_warmup(eng, cases, rank: int, layout, prof, progress):
+def _run_warmup(eng, cases, rank: int, layout, prof, progress, late):
     import json
 
     import torch
     import torch.distributed as dist
 
+    from . import late_graphs
     from .warmup import run_warmup
 
     rep = run_warmup(eng, cases, rank, layout.world, layout.attn_dp, prof.global_pages, prof.local_pages,
                      precompile=os.environ.get("ERGO_WARMUP_PRECOMPILE", "1") != "0", log=lambda *a: None,
                      barrier=lambda: dist.all_reduce(torch.zeros(1)), progress=progress,
                      max_context=prof.max_context, chunk=prof.prefill_chunk)
+    late_graphs.watch(late, rank)
     d = os.environ.get("ERGO_WARMUP_REPORT_DIR")
     if d:
         os.makedirs(d, exist_ok=True)
