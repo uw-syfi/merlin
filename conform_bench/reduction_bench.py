@@ -264,7 +264,7 @@ def run_rank(b: Bench, args, log, beat) -> dict:
         every = [torch.empty_like(t) for _ in range(dist.get_world_size())]
         dist.all_gather(every, t)
         return float(max(every))
-    precompile(rank, [lambda a=a: b.arm(*a)() for a in ARMS + REFS], beat)
+    precompile(b.rank, [lambda a=a: b.arm(*a)() for a in ARMS + REFS], beat)
     fns = {}
     for a in ARMS + REFS:
         beat(f"first call {arm_name(a)}")
