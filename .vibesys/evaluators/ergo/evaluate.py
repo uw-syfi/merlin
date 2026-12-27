@@ -264,7 +264,8 @@ def service(contract, dest, accept):
             require(MODEL in ids, f"/v1/models must list {MODEL}")
             constructed = [json.loads(line) for line in audit.read_text().splitlines()] if audit.is_file() else []
             engines = audit_engines(constructed, cfg, contract)
-            write(dest / "chip_audit.json", dict(engines, drafter=audit_drafters(constructed, engines)))
+            write(dest / "chip_audit.json", dict(engines, drafter=audit_drafters(constructed, engines),
+                                                 weight_layouts=weights.check_layouts(constructed)))
             files.check()
             yield base
             files.check()

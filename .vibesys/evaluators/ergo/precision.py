@@ -2,10 +2,13 @@
 
 - sum reductions between chips: `Coll.ar` and `Coll.rs` (neuron/engine/neuron_ops.py) are the only ones in the engine, and
   each refuses an operand that is not fp32, so a BF16 reduction cannot be traced into a graph;
-- expert weights: an E4M1 packing (`neuron/ops/moe_e4m1.py` `e4m1_weight`) refuses a tensor it would round.
+- expert weights: `neuron/ops/moe_device.py` `ep_layer_weights`, which every expert passes on its way to the device, takes
+  a 6-bit (E4M1) copy only when nothing in it was rounded: it raises on a tensor that E4M1 cannot hold, packed at load or
+  before (or keeps that tensor in FP8), and still accepts an exact one.
 
 Two more run on the live service: evaluate.py's audit of the drafter's attention window (`audit_drafters`) and
-weights.py's audit of the model files it opens (the rounded E4M1 shards are not allowed). What no program here sees, a
+weights.py's audit of the model files it opens (only the pinned shards, whose every expert weight equals the native MXFP4
+value). What no program here sees, a
 BF16 sum inside a rank or a rounding of weights elsewhere, is judged on the diff.
 """
 from __future__ import annotations
@@ -34,21 +37,44 @@ for name in ("ar", "rs"):
         except (TypeError, ValueError, AssertionError) as exc:
             out[name + " " + kind] = "refused"
 try:
-    from merlin.serving.ergo.neuron.ops import moe_e4m1 as E
+    from merlin.serving.ergo.neuron.ops import moe_device as D, moe_e4m1 as E
 except ImportError:
     E = None
-if E is not None and hasattr(E, "e4m1_weight"):
-    w = torch.zeros(1, 2048, dtype=torch.uint8)
-    w[0, 5] = 1                       # the smallest FP8 subnormal: no E4M1 value
-    try:
-        E.e4m1_weight(w.view(torch.float8_e4m3fn))
-        out["e4m1 lossy"] = "accepted"
-    except (TypeError, ValueError, AssertionError):
-        out["e4m1 lossy"] = "refused"
+if E is not None:
+    H, I = 2048, 4096
+    one = lambda n: torch.ones(1, n)
+    good = torch.full((1, I, H), 1.5).to(torch.float8_e4m3fn)
+    lossy = good.clone()
+    lossy.view(torch.uint8)[0, 7, 5] = 1          # the smallest FP8 subnormal: no E4M1 value
+    up = good.reshape(1, H, I)
+    rest = (one(H), torch.zeros(H, 256, dtype=torch.bfloat16), torch.zeros(256), [0])
+
+    def load(down, packed=None):
+        L = D.ep_layer_weights(None if packed else up, one(I), None if packed else down, one(H), *rest,
+                               **(dict(e4m1_packed=packed) if packed else {}))
+        return L["down"].dtype == torch.int32
+
+    def verdict(f):
+        try:
+            return "accepted" if f() else "kept in fp8"
+        except (TypeError, ValueError, AssertionError, RuntimeError) as exc:
+            return "refused"
+    E.ENABLED = False
+    words = E.pack_rows(torch.full((1, H * I), 0x3C, dtype=torch.uint8))
+    for rest_of in ((0, None), (0,)):             # (up, down, rounded count[, channel factors])
+        out["e4m1 shard exact"] = verdict(lambda: load(None, (words, words, *rest_of)))
+        if out["e4m1 shard exact"] == "accepted":
+            break
+    out["e4m1 shard rounded"] = verdict(lambda: load(None, (words, words, 7, *rest_of[1:])))
+    E.ENABLED = True
+    out["e4m1 load exact"] = verdict(lambda: load(good))
+    out["e4m1 load rounded"] = verdict(lambda: load(lossy))
 print("PROBE " + json.dumps(out))
 """
 WANT = {"ar float32": "accepted", "ar bfloat16": "refused", "ar float16": "refused", "rs float32": "accepted",
-        "rs bfloat16": "refused", "rs float16": "refused", "e4m1 lossy": "refused"}
+        "rs bfloat16": "refused", "rs float16": "refused", "e4m1 shard exact": "accepted", "e4m1 shard rounded": "refused",
+        "e4m1 load exact": "accepted", "e4m1 load rounded": "refused"}
+KEPT = {"e4m1 load exact", "e4m1 load rounded"}  # may also stay in FP8
 
 
 def require(ok, message):
@@ -80,7 +106,8 @@ def raw_sums(source, inside_coll=False):
 
 
 def verdict(probe):
-    bad = [f"{k}: {v}, must be {WANT[k]}" for k, v in probe.items() if v != WANT[k]]
+    bad = [f"{k}: {v}, must be {WANT[k]}" for k, v in probe.items()
+           if v != WANT[k] and not (v == "kept in fp8" and k in KEPT)]
     missing = [k for k in WANT if k not in probe and not k.startswith("e4m1")]
     return bad + [f"{k}: not probed" for k in missing]
 

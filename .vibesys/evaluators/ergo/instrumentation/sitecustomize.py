@@ -7,7 +7,8 @@ engine reports (`self.layout`, if it has one), pid / ppid. It wraps the DSPARK d
 (`merlin.serving.ergo.dspark.drafter.Drafter`) the same way and records its attention window and draft length. It wraps
 no step, so the candidate may change the engine's
 step API freely; it only proves which engines ran in which processes on which logical cores, and that none of them
-was built over the CPU reference ops.
+was built over the CPU reference ops. It also records each weight layout (`shards.json`) a process opens, once per
+process: reading one takes less time than the once-a-second scan of weights.py needs to see it.
 """
 import functools
 import importlib.abc
@@ -54,6 +55,18 @@ def _wrap_drafter(module):
                      window=getattr(self, "window", None), draft_tokens=getattr(self, "n", None)))
 
     module.Drafter.__init__ = init
+
+
+_LAYOUTS = set()
+
+
+def _opened(event, args):
+    if event != "open" or not isinstance(args[0], (str, os.PathLike)):
+        return
+    path = os.fspath(args[0])
+    if isinstance(path, str) and os.path.basename(path) == "shards.json" and path not in _LAYOUTS:
+        _LAYOUTS.add(path)
+        _record(dict(type="layout", path=os.path.realpath(path)))
 
 
 class _Loader(importlib.abc.Loader):
@@ -103,3 +116,4 @@ if os.path.isdir("/vibesys/cache"):
 
 if os.environ.get("ERGO_CONSTRUCTOR_AUDIT"):
     sys.meta_path.insert(0, _Finder())
+    sys.addaudithook(_opened)

@@ -104,9 +104,15 @@ Before a check or a measure launches the service:
 
 - every sum between ranks goes through `Coll.ar` or `Coll.rs` (`neuron/engine/neuron_ops.py`), and both raise on an
   operand that is not fp32, whatever the group;
-- `neuron/ops/moe_e4m1.py` `e4m1_weight`, if it exists, raises on a tensor whose values E4M1 cannot hold exactly.
+- `neuron/ops/moe_device.py` `ep_layer_weights` accepts a 6-bit (E4M1) copy of the experts only when nothing in it was
+  rounded. A pre-packed copy with a rounded count above 0 raises; a tensor E4M1 cannot hold, packed at load, raises or
+  stays in FP8. An exact copy is accepted. Nothing is probed when the engine has no E4M1 form.
 
-On the running service: the drafter's window, and no process may open the rounded shards `shards-v1-c32-e4m1`.
+On the running service: the drafter's window, and the weight files. Every model file a process opens must be pinned, and so
+must every `shards.json`, which decides where the experts come from. The two pinned layouts hold the native MXFP4 value
+of every expert weight. `shards-v1-c1`, `shards-v1-c32` and `shards-v1-c32-e4m1` round some of them and are not pinned.
+Three expert tensors of `fp8-row-kn` itself are rounded too (layers 5, 61 and 62), so a layout derived during the launch
+takes its experts from a pinned layout.
 
 ## What the check runs (checks.py, in this order)
 

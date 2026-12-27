@@ -109,7 +109,7 @@ it is up.
 
 | Part | Required, profile `C1` | Checked by |
 |---|---|---|
-| Routed expert weights | FP8 E4M3 with per-channel power-of-two scales (`fp8-row-kn`) | the pin of the model files |
+| Routed expert weights | The native MXFP4 values, every one exact: FP8 E4M3 (`shards-v1-c32-exact`) or 6-bit E4M1 (`shards-v1-c32-e4m1-exact`), each with exact power-of-two scales | the pin holds only these two layouts, and the service may open no other; `ep_layer_weights` must raise on a rounded 6-bit copy |
 | Every other weight | as published (BF16; fp32 where published so) | the pin |
 | Activations | BF16 matmul operands; residual stream, norms, softmax and router in fp32 | review of the diff |
 | Sums between chips | fp32 operands and fp32 accumulation, in prefill and decode | `Coll.ar` and `Coll.rs` must raise on anything else, and no other sum between ranks may exist |
@@ -150,10 +150,8 @@ its AgentX methodology page. Whether to close them is the user's decision; until
 
 1. **Adaptive draft lengths.** The rules neither allow nor forbid them, and InferenceX forces no length on a run that
    changes its draft length by load. This task holds each length to its own number and reports the mix.
-2. **Expert weights** "must match native MXFP4". The FP8 checkpoint re-encodes them: 123 of 126 expert tensors are
-   bit-exact, the other 3 within 3.2e-7 relative.
-3. **Tolerated errors.** InferenceX has no exemption for the 1-2 token replies described under "One sample".
-4. **Context.** `/config` reports 1,048,576 tokens, but main's `C1` can hold at most 956,928 (prompt + output) for one
+2. **Tolerated errors.** InferenceX has no exemption for the 1-2 token replies described under "One sample".
+3. **Context.** `/config` reports 1,048,576 tokens, but main's `C1` can hold at most 956,928 (prompt + output) for one
    request; a longer one gets HTTP 400, which voids the run. 127 corpus requests in 7 of the 393 traces are longer. The
    first of those traces is the 56th in play order, and one hour at concurrency 1 reaches only the first few.
 

@@ -49,11 +49,22 @@ def main(contract, task, root):
     pin = weights.load_pin()
     assert pin["checkpoint"] == "fp8-row-kn" and pin["manifest_files_verified"] == 191, pin["checkpoint"]
     assert pin["source"]["revision"] == contracts.REVISION
-    for d in ("shards-v1-c1", "shards-v1-c32", "shard-pool"):       # what the C1 / C32 profiles may load
-        assert d in pin["derived"] and any(r.startswith(d + "/") for r in pin["files"]), d
-    open_ok = weights.allowed_paths(pin, "/m")
-    assert list(pin["refused"]) == ["shards-v1-c32-e4m1"] and "shards-v1-c32-e4m1" not in pin["derived"]
-    assert any("/shards-v1-c32/" in p for p in open_ok) and not any("e4m1" in p for p in open_ok), "rounded shards"
+    exact = ["shards-v1-c32-exact", "shards-v1-c32-e4m1-exact"]     # what the C1 / C32 profiles may load
+    assert pin["derived"] == ["shard-pool"] + exact, pin["derived"]
+    open_ok = weights.allowed_paths(pin)
+    layout = lambda d: dict(type="layout", path=os.path.realpath(f"{weights.MOUNT}/{d}/shards.json"))
+    assert len(weights.check_layouts([layout(d) for d in exact])) == 2
+    packed = [os.path.realpath(f"{weights.MOUNT}/{exact[1]}/e4m1/rank{r:02d}.safetensors") for r in range(64)]
+    assert len(set(packed)) == 64 and set(packed) <= open_ok
+    for d in ("shards-v1-c1", "shards-v1-c32", "shards-v1-c32-e4m1"):       # each rounds some expert weights
+        assert layout(d)["path"] not in open_ok, d
+        try:
+            weights.check_layouts([layout(exact[0]), layout(d)])
+        except AssertionError:
+            continue
+        raise AssertionError(f"check_layouts accepted {d}")
+    rounded = {f"{weights.MOUNT}/shards-v1-c32-e4m1/e4m1/rank{r:02d}.safetensors" for r in (0, 18, 43, 51, 55, 58)}
+    assert not {os.path.realpath(p) for p in rounded} & open_ok, "rounded E4M1 shards"
     for d in pin["drafters"]:     # each pinned drafter: every file pinned, its weights included
         rels = [r for r in pin["files"] if r.startswith(d + "/")]
         assert any(r.endswith(".safetensors") for r in rels) and d + "/config.json" in rels, (d, rels)
@@ -194,8 +205,11 @@ def precision_selftest(contract):
     assert precision.verdict(dict(precision.WANT)) == []
     for k, v in precision.WANT.items():
         assert precision.verdict({**precision.WANT, k: "accepted" if v == "refused" else "refused"}), k
-    assert precision.verdict({"e4m1 lossy": "refused"}) and not precision.verdict(
-        {k: v for k, v in precision.WANT.items() if k != "e4m1 lossy"})
+    no_e4m1 = {k: v for k, v in precision.WANT.items() if not k.startswith("e4m1")}
+    assert precision.verdict({"e4m1 load rounded": "refused"}) and not precision.verdict(no_e4m1)
+    kept = "kept in fp8"
+    assert not precision.verdict({**precision.WANT, "e4m1 load rounded": kept, "e4m1 load exact": kept})
+    assert precision.verdict({**precision.WANT, "e4m1 shard rounded": kept})
     engines = dict(cores=[str(c) for c in range(64)], engines=64)
     rows = [dict(type="drafter", window=contracts.DRAFT_WINDOW, visible_cores=str(c)) for c in range(64)]
     assert evaluate.audit_drafters(rows, engines)["drafters"] == 64
