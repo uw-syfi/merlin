@@ -15,7 +15,7 @@ Arms (every rank changes together; shapes and the order of the remaining collect
   moe_kernel      no router, no expert kernel; gather, shared expert and reduction stay
   moe_all         moe_kernel without the MoE's collectives (local copies of the same shape). moe_kernel's step - this
                   step = the MoE's collectives
-  bf16_sums       every reduction in BF16 instead of fp32 (timing only)
+  bf16_sums       the target layers' reductions in BF16 instead of fp32 (timing only; the drafter's stay fp32)
   global_kernel   the global layers' kernel gives empty partials; QKV, KV writes, all collectives and wo stay
   global_all      no global attention at all
   local_all       no local attention at all
@@ -65,7 +65,8 @@ STATES4 = {"a": [[(U, 7)] * 4] * 4, "b": _B,
 # 8 slots per group (profile C32): 32 rows are 8 blocks of 3 drafts
 STATES8 = {"a": [[(U, 4)] * 8] * 4, "b": [[(c, 4) for c, _ in g] * 2 for g in STATES4["b"]],
            "c": [[(c, 4) for c, _ in g] * 2 for g in STATES4["c"]], "d": STATES4["d"]}
-CLAIM = 0.45  # plan 5: MoE kernel + global-attention kernel + serial host work, of state b's cycle
+CLAIM = 0.45  # plan 5: MoE kernel + global-attention kernel + serial host work (step broadcast, first launch), of
+#               state b's cycle (broadcast + step)
 
 
 # ------------------------------------------------------------------------------------------------------ the step
@@ -206,20 +207,18 @@ class Arms:
     """Switches a built engine between the served step and the removal arms, by replacing the region callables. The
     served callables are never edited."""
 
-    def __init__(self, ops):
+    def __init__(self, ops, backend=None):
+        """backend: for torch.compile (default: the served one; on the CPU the bodies run as they are)."""
+        import torch
+
         from . import moe_kl as MK, neuron_ops as NO
         self.ops, lay = ops, ops.layout
-        if str(ops.dev) == "cpu":
-            def comp(f):
-                return f
-        else:
+        if backend is None and str(ops.dev) != "cpu":
             from libtorch_neuronx_lite.compile.native_backend import register
+            backend = register()
 
-            import torch
-            be = register()
-
-            def comp(f):
-                return torch.compile(f, backend=be, fullgraph=True, dynamic=False)
+        def comp(f):
+            return f if backend is None else torch.compile(f, backend=backend, fullgraph=True, dynamic=False)
         c16 = bf16_coll(ops.coll)
         sums = dict(ar=c16.ar, red=c16.red)
         geo = dict(dp=lay.attn_dp, world=lay.world, tp=lay.attn_tp)
@@ -249,6 +248,7 @@ class Arms:
         def call(*a, **k):
             k.update({x: v for x, v in over.items() if x in k}, **(add or {}))
             if moe is not None and "moe_fn" in k:
+                assert ("dec", True) in tuple(k["moe_kw"]), "the MoE arms replace the NKI decode body only"
                 k.update(moe_fn=block_moe_arm, moe_kw=tuple(k["moe_kw"]) + tuple(moe.items()))
             return fn(*a, **k)
         return call
@@ -330,6 +330,12 @@ class HostClock:
         self.wall["start"] = time.time()
 
 
+def graphs() -> int:
+    """Graphs torch.compile has built in this process."""
+    from torch._dynamo.utils import counters
+    return int(counters["stats"]["unique_graphs"])
+
+
 def host_busy(s: float) -> float:
     """CPUs busy on the whole host over s seconds."""
     def read():
@@ -407,14 +413,14 @@ def verdict(tab: dict, ondemand=()) -> dict:
     if b and {"moe_kernel", "global_kernel"} <= set(b["arms"]):
         cyc = b["full_ms"] + b["bcast_ms"]
         parts = {k: b["arms"][k]["removed_ms"] for k in ("moe_kernel", "global_kernel")}
-        parts["serial_host"] = b["serial_ms"]
+        parts["serial_host"] = round(b["serial_ms"] + b["bcast_ms"], 2)  # (the device has no work in either)
         s, err = sum(parts.values()) / cyc, 2 * b["aa_spread_ms"] / cyc
         out["claim"] = dict(parts_ms=parts, cycle_ms=round(cyc, 2), share=round(s, 3), error=round(err, 3),
                             holds="yes" if s - err >= CLAIM else "no" if s + err < CLAIM else "within noise")
     if b and "a" in tab:
         d, e = b["full_ms"] - tab["a"]["full_ms"], 2 * max(b["aa_spread_ms"], tab["a"]["aa_spread_ms"])
         out["uneven_contexts"] = dict(b_minus_a_ms=round(d, 2), error_ms=round(e, 2), reading=(
-            "explain the served gap" if d >= 16 else "explain part of the served gap" if d >= max(5.0, e) else
+            "explain the served gap" if d >= max(16.0, e) else "explain part of the served gap" if d >= max(5.0, e) else
             "do not explain the served gap: log the host sections in the service loop"))
         if "c" in tab:
             out["uneven_contexts"]["past_262144_ms"] = round(b["full_ms"] - tab["c"]["full_ms"], 2)
@@ -426,7 +432,8 @@ def table(tab: dict, v: dict, hosts: dict | None = None) -> str:
     w = "".join(f"{s:>16}" for s in st)
     L = [f"{'ms':<20}{w}", f"{'full step':<20}" + "".join(f"{tab[s]['full_ms']:>16.1f}" for s in st),
          f"{'A/A spread':<20}" + "".join(f"{tab[s]['aa_spread_ms']:>16.2f}" for s in st),
-         f"{'quiet rounds':<20}" + "".join(f"{str(tab[s]['quiet_rounds']) + '/' + str(tab[s]['all_rounds']):>16}" for s in st),
+         f"{'quiet rounds':<20}" + "".join(f"{str(tab[s]['quiet_rounds']) + '/' + str(tab[s]['all_rounds']):>16}"
+                                       for s in st),
          f"{'step broadcast':<20}" + "".join(f"{tab[s]['bcast_ms']:>16.1f}" for s in st),
          f"{'serial host':<20}" + "".join(f"{tab[s]['serial_ms']:>16.1f}" for s in st),
          "removed (* = less than twice the A/A spread: not resolved)"]
@@ -458,8 +465,9 @@ class Bench:
         import torch.distributed as dist
         self.dist, self.eng, self.ops, self.prof, self.states, self.a = dist, eng, eng.ops, prof, states, args
         self.rank, self.n, self.core = dist.get_rank(), dist.get_world_size(), core
-        self.t0, self.beat, self.no = time.time(), beat, 0
+        self.t0, self.beat, self.no, self.waited = time.time(), beat, 0, 0.0
         self.pg = prof.dspark_track_per_group
+        self.trace_first = str(eng.ops.dev) != "cpu" or bool(args.cpu_engine)  # phase A of the arms' warm-up
         self.visits, self.hosts, self.regions, self.skew, self.hbm, self.ondemand = [], {}, {}, {}, {}, []
         if self.rank == 0:
             os.makedirs(args.out, exist_ok=True)
@@ -524,7 +532,7 @@ class Bench:
                 self.log("arms A: waiting for the compiler")
             return on, errs
         t = time.time()
-        if str(ops.dev) != "cpu" and mine:
+        if self.trace_first and mine:
             _precompile(phase_a, self.log)
         # Every rank traced another case: forget what that left behind, so that all launch the same regions from here on
         self.arms.set("full")
@@ -545,12 +553,15 @@ class Bench:
                 self.eng.forward(b)
                 ms.append(round(1e3 * (time.time() - t), 1))
             self.log(f"arms B {s}/{arm}: first {ms[0]} ms, then {ms[1]} ms")
+            self.memory(f"arms {s}/{arm}")
         self.arms.set("full")
 
     # ---- the timed part
     def quiet(self) -> float:
-        """CPUs busy on the host outside this job just before a round; waits up to --quiet-wait s for a quiet host."""
-        t_end = time.time() + self.a.quiet_wait
+        """CPUs busy on the host outside this job just before a round; waits up to --quiet-wait s for a quiet host (in
+        all rounds together up to --quiet-total s)."""
+        t_in = time.time()
+        t_end = t_in + min(self.a.quiet_wait, self.a.quiet_total - self.waited)
         while True:
             self.barrier()
             c0, t0 = time.process_time(), time.time()
@@ -563,6 +574,7 @@ class Bench:
             out, stop = self.agree((out, out <= self.a.quiet_cpus or time.time() > t_end))
             self.beat("quiet gate")
             if stop:
+                self.waited += time.time() - t_in
                 return out
             self.log(f"host not quiet: {out:.1f} CPUs busy outside the job")
 
@@ -603,7 +615,8 @@ class Bench:
         self.arms.set("full")
         host = {k: med([h.get(k, 0.0) for h in keep["host"]]) for k in keep["host"][0]}
         allh = self.gather(host)
-        self.hosts[state] = {k: [round(allh[r].get(k, 0.0), 2) for r in (0, 1)] for k in allh[0]}
+        self.hosts[state] = {k: [round(allh[r].get(k, 0.0), 2) for r in (0, min(1, self.n - 1))]
+                              for k in allh[0]}
         walls = self.gather([(w["start"], w["begun"], w["first"]) for w in keep["wall"]])
         n = len(walls[0])
         self.skew[state] = {name: round(med([1e3 * (max(x[i][j] for x in walls) - min(x[i][j] for x in walls))
@@ -635,7 +648,7 @@ class Bench:
         self.log("arms' graphs start")
         self.warm()
         self.memory("arms warm")
-        self.clock = HostClock(self.ops)
+        self.clock, n0 = HostClock(self.ops), graphs()
         h = _OnDemand(self.ondemand)
         logging.getLogger("ergo.service").addHandler(h)
         for state in self.states:
@@ -653,6 +666,8 @@ class Bench:
                     self.visit(state, rnd, arm, out, keep)
             self.finish_state(state, keep)
         logging.getLogger("ergo.service").removeHandler(h)
+        if graphs() > n0:
+            self.ondemand.append(f"{graphs() - n0} graphs built on a rank")
         self.ondemand[:] = sorted({m for part in self.gather(list(self.ondemand)) for m in part})
         self.memory("end")
         tab, v = self.save(partial=False)
@@ -750,7 +765,7 @@ class Watch:
             with open(f) as h:
                 t, _, text = h.read().partition("\n")
             found.append((float(t or 0), os.path.basename(f)[:-4], text))
-        return "FIRST ERROR, {1}:\n{2}".format(*min(found)) if found else ""
+        return "FIRST ERROR, {1}:\n{2}".format(*min(found)).rstrip() if found else ""
 
 
 @contextmanager
@@ -804,33 +819,44 @@ def _rank(rank: int, cores: list, port: int, args, watch: Watch) -> None:
     sys.exit(rc)
 
 
+def cpu_engine(name: str):
+    """--cpu-engine module:function -> function(rank) -> (engine, profile, layout, states): the same run without devices."""
+    import importlib
+    mod, _, fn = name.partition(":")
+    return getattr(importlib.import_module(mod), fn)
+
+
 def _rank_main(rank: int, cores: list, port: int, args, watch: Watch) -> int:
-    os.environ["NEURON_RT_NUM_CORES"] = "1"
-    os.environ["NEURON_RT_VISIBLE_CORES"] = str(cores[rank])
-    os.environ["NEURON_RT_DISABLE_EXECUTION_BARRIER"] = "1"
-    os.environ.setdefault("NEURON_RT_EXEC_TIMEOUT", "600")
+    if not args.cpu_engine:
+        os.environ["NEURON_RT_NUM_CORES"] = "1"
+        os.environ["NEURON_RT_VISIBLE_CORES"] = str(cores[rank])
+        os.environ["NEURON_RT_DISABLE_EXECUTION_BARRIER"] = "1"
+        os.environ.setdefault("NEURON_RT_EXEC_TIMEOUT", "600")
     import torch
     import torch.distributed as dist
     torch.set_num_threads(2)
     dist.init_process_group("gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=len(cores))
     import libtorch_neuronx_lite  # noqa: F401  (names the neuron device)
-    torch.zeros(1, device="neuron:0").cpu()
-    from . import bringup as B
     from . import warmup as W
     from .runner import _warmup_max_ctx, build_rank_engine
-
-    prof = profile(args)
-    lay = B._layout(len(cores), prof.layout)
-    eng, cap = build_rank_engine(rank, lay, prof, torch.device("neuron:0"))
+    if args.cpu_engine:
+        eng, prof, lay, states = cpu_engine(args.cpu_engine)(rank)
+    else:
+        from . import bringup as B
+        torch.zeros(1, device="neuron:0").cpu()  # the runtime before the weights
+        prof = profile(args)
+        lay = B._layout(len(cores), prof.layout)
+        eng, _ = build_rank_engine(rank, lay, prof, torch.device("neuron:0"))
+        states = STATES4 if prof.dspark_track_per_group == 4 else STATES8
+        for item in filter(None, prof.engine_options.split(";")):
+            k, v = item.split("=", 1)
+            eng.ops.set_option(k.strip(), int(v) if v.strip().isdigit() else v.strip())
     ops = eng.ops
-    for item in filter(None, prof.engine_options.split(";")):
-        k, v = item.split("=", 1)
-        ops.set_option(k.strip(), int(v) if v.strip().isdigit() else v.strip())
-    states = STATES4 if prof.dspark_track_per_group == 4 else STATES8
-    bench = Bench(eng, prof, {k: states[k] for k in args.states.split(",")}, args,
-                  beat=lambda what="": watch.beat(rank, what), core=cores[rank])
+    bench = Bench(eng, prof, {k: states[k] for k in args.states.split(",") if k in states}, args,
+                  beat=lambda what="": watch.beat(rank, what), core=None if args.cpu_engine else cores[rank])
     log = bench.log
-    log("engine ready: layers", eng.cfg.num_hidden_layers, "layout", lay.name, "capacity", cap)
+    log("engine ready: layers", eng.cfg.num_hidden_layers, "layout", lay.name, "global pages",
+        prof.global_pages)
     bench.memory("loaded")
     cases, _ = W.plan(prof, ops, max_context=_warmup_max_ctx(prof), groups=lay.attn_dp)
     if args.warm == "decode":  # (no prefill graphs: their part of the warm-up and the pool transitions fall away)
@@ -865,10 +891,13 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--quiet-cpus", type=float, default=4.0)
     ap.add_argument("--quiet-s", type=float, default=1.0)
     ap.add_argument("--quiet-wait", type=float, default=20.0, help="seconds a round waits for a quiet host")
+    ap.add_argument("--quiet-total", type=float, default=300.0)
     ap.add_argument("--budget-min", type=float, default=42.0, help="no new round (after 4 per state) past this")
     ap.add_argument("--reserve-s", type=float, default=60.0)
     ap.add_argument("--stall", type=float, default=290.0, help="seconds without progress on any rank")
     ap.add_argument("--stall-compiling", type=float, default=1200.0, help="the same while a compiler runs")
+    ap.add_argument("--cpu-engine", default="", help=argparse.SUPPRESS)
+    ap.add_argument("--cpu-world", type=int, default=8, help=argparse.SUPPRESS)
     ap.add_argument("--out", default=os.environ.get("VIBESYS_ARTIFACTS_DIR", "logs/decode_bench"))
     return ap
 
@@ -899,17 +928,20 @@ def main(argv=None) -> None:
     os.environ["ERGO_DSPARK_ACCEPT"] = "real"
     print("env", {k: os.environ[k] for k in sorted(os.environ) if k.startswith("ERGO_")}, flush=True)
     print(f"profile {prof.name}: {prof.global_pages} global pages, {args.spare_pages} taken out", flush=True)
-    lay = B._layout(64, prof.layout)
-    allc = visible_cores(os.environ.get("NEURON_RT_VISIBLE_CORES", ""))
-    if len(allc) < 64:
-        sys.exit(f"{len(allc)} cores are visible, the bench needs 64")
-    cores = [allc[lay.rank_to_core(r)] for r in range(64)]
+    if args.cpu_engine:
+        cores = list(range(args.cpu_world))
+    else:
+        lay = B._layout(64, prof.layout)
+        allc = visible_cores(os.environ.get("NEURON_RT_VISIBLE_CORES", ""))
+        if len(allc) < 64:
+            sys.exit(f"{len(allc)} cores are visible, the bench needs 64")
+        cores = [allc[lay.rank_to_core(r)] for r in range(64)]
     if not os.environ.get("NEURON_RT_ROOT_COMM_ID"):
         os.environ["NEURON_RT_ROOT_COMM_ID"] = f"127.0.0.1:{free_port()}"
     ctx = mp.get_context("spawn")
-    watch = Watch(ctx, 64, args.out, args.stall, args.stall_compiling)
+    watch = Watch(ctx, len(cores), args.out, args.stall, args.stall_compiling)
     port = free_port()
-    procs = [ctx.Process(target=_rank, args=(r, cores, port, args, watch)) for r in range(64)]
+    procs = [ctx.Process(target=_rank, args=(r, cores, port, args, watch)) for r in range(len(cores))]
     for p in procs:
         p.start()
     sys.exit(supervise(procs, watch))
