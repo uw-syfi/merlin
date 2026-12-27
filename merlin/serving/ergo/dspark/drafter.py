@@ -380,7 +380,8 @@ def spec_body(caps, ip, fp, pair, fc_s, hn_w, kp, vp, kn, Lw, norm_w, emb, vlo, 
 # ------------------------------------------------------------------------------------------------ the rank's drafter
 class Drafter:
     def __init__(self, ops, src, n: int = 3, ring: int | None = None, window: int | None = None, w1_rep: bool = False,
-                 kt: int | None = None):
+                 kt: int | None = None, mlp_shard: tuple[int, int] | None = None):
+        """mlp_shard: (index, count) of this rank's cut of the draft layers' MLP; None = its attn_tp cut."""
         from merlin.serving.ergo.neuron.engine import neuron_ops as NO
         self.ops, self.src, self.n = ops, src, int(n)
         c = src.cfg
@@ -404,7 +405,10 @@ class Drafter:
         k0 = (a * self.Hkv // tp) if tp > self.Hkv else a * self.kvh
         D, H = self.D, self.H
         I = c["intermediate_size"]
-        Is, Hs = I // tp, H // tp
+        Hs = H // tp
+        mi, mc = mlp_shard or (a, tp)
+        assert I % mc == 0, (I, mc)
+        Is = I // mc
         mm = NO.MM
         self.mm = mm
         dev = ops.dev
@@ -422,9 +426,9 @@ class Drafter:
                  "oT": to(g(p + "self_attn.o_proj.weight", None, None, a * self.tq * D, (a + 1) * self.tq * D).T
                           .contiguous()),
                  "qn": tof(g(p + "self_attn.q_norm.weight")), "kn": tof(g(p + "self_attn.k_norm.weight")),
-                 "gate": to(g(p + "mlp.gate_proj.weight", a * Is, (a + 1) * Is)),
-                 "up": to(g(p + "mlp.up_proj.weight", a * Is, (a + 1) * Is)),
-                 "dT": to(g(p + "mlp.down_proj.weight", None, None, a * Is, (a + 1) * Is).T.contiguous())}
+                 "gate": to(g(p + "mlp.gate_proj.weight", mi * Is, (mi + 1) * Is)),
+                 "up": to(g(p + "mlp.up_proj.weight", mi * Is, (mi + 1) * Is)),
+                 "dT": to(g(p + "mlp.down_proj.weight", None, None, mi * Is, (mi + 1) * Is).T.contiguous())}
             self.Lw.append(W)
             kp.append(W["k"])
             vp.append(W["v"])

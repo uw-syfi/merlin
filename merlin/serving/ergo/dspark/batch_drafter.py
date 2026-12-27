@@ -110,15 +110,24 @@ def accept_b(pair, prow, dr, *, world: int, B: int, S: int):
     return g, k, anchor
 
 
-def _draft_mlp(x, W, eps, mm, ar):
+def _draft_mlp(x, W, eps, mm, ar, ag, axis: str, dpn: int, gsel):
+    """x [rows, H] + the draft layer's MLP. axis "world": a rank holds 1 / world of the MLP, so with DP-local slots
+    (gsel: this rank's group) every group's rows are all-gathered over attn_dp, the fp32 partials reduced over the world
+    and the group's own rows kept. axis "attn_tp": 1 / attn_tp of it, this group's rows only."""
     h = _rms(x, W["post"], eps).to(mm)
+    local = gsel is not None and axis == "world"
+    if local:
+        h = ag(h.contiguous(), "attn_dp").reshape(dpn * x.shape[0], -1)
     a = F.silu((h @ W["gate"].T).float()) * (h @ W["up"].T).float()
-    return x + ar((a.to(mm) @ W["dT"]).float(), "attn_tp")
+    y = ar((a.to(mm) @ W["dT"]).float(), axis)
+    if local:
+        y = y.reshape(dpn, x.shape[0], -1).index_select(0, gsel).reshape(x.shape[0], -1)
+    return x + y
 
 
 def prop_layers_b(ipb, fpb, pair, Lw, emb, vlo, w1, RK, RV, RP, *, B: int, S: int, N: int, RS: int, world: int,
                   mask_id: int, eps: float, window: int, tq: int, kvh: int, D: int, mm, ar, bl: int = 0, dpn: int = 1,
-                  ag=None, rimpl: str = "torch"):
+                  ag=None, rimpl: str = "torch", mlp_axis: str = "world"):
     """Batched accept + draft layers. ipb = [prow B*S | drafts B*(S-1) | qpos B*S*N | slot B (| group 1)] (int64),
     fpb = [qcos B*S*N*D | qsin B*S*N*D] -> (x [B*N, H] fp32, kg [B, 1 + S] int64, e [B, r] fp32).
     bl > 0: DP-local slots (B = dpn * bl rows, group-major): accept + embedding run globally, the draft layers run
@@ -152,7 +161,7 @@ def prop_layers_b(ipb, fpb, pair, Lw, emb, vlo, w1, RK, RV, RP, *, B: int, S: in
         x = ar(x, "world")
         e = w1.index_select(0, anchor).float()
     kg = torch.cat([k.view(B, 1), g], dim=1)
-    Bg = B
+    Bg, gsel = B, None
     if bl:  # DP-local slots: slice this group's bl rows (row g * bl + j = local slot j) on its own bl-slot ring
         gsel = ipb[o:o + 1]
         sel = lambda t: t.reshape(dpn, bl, *t.shape[1:]).index_select(0, gsel).reshape(bl, *t.shape[1:])  # noqa: E731
@@ -176,7 +185,8 @@ def prop_layers_b(ipb, fpb, pair, Lw, emb, vlo, w1, RK, RV, RP, *, B: int, S: in
         if rimpl == "nki":
             from .ring_b import ring_attn_b
             oo = ring_attn_b(qg, RK[j], RV[j], RP, kk, v, apos, qpos, window, scale)
-            x = _draft_mlp(x + ar((oo.reshape(B * N, tq * D).to(mm) @ W["oT"]).float(), "attn_tp"), W, eps, mm, ar)
+            x = _draft_mlp(x + ar((oo.reshape(B * N, tq * D).to(mm) @ W["oT"]).float(), "attn_tp"), W, eps, mm, ar, ag,
+                           mlp_axis, dpn, gsel)
             continue
         if bl:  # DP-local BF16 rings: row j reads local slot j directly (no index_select copy)
             if RK[j].shape != RV[j].shape:
@@ -210,7 +220,8 @@ def prop_layers_b(ipb, fpb, pair, Lw, emb, vlo, w1, RK, RV, RP, *, B: int, S: in
         pmat = torch.softmax(sc.masked_fill(~mask[:, None, None], float("-inf")), dim=-1)
         oo = torch.einsum("bkgnt,btkd->bnkgd", pmat[..., :RS].to(mm), Vb).float() + \
             torch.einsum("bkgnm,bmkd->bnkgd", pmat[..., RS:], v)
-        x = _draft_mlp(x + ar((oo.reshape(B * N, tq * D).to(mm) @ W["oT"]).float(), "attn_tp"), W, eps, mm, ar)
+        x = _draft_mlp(x + ar((oo.reshape(B * N, tq * D).to(mm) @ W["oT"]).float(), "attn_tp"), W, eps, mm, ar, ag,
+                       mlp_axis, dpn, gsel)
     if bl:  # gather every group's rows back (group-major = global slot order) for the vocab-sharded head
         x = ag(x.contiguous(), "attn_dp").reshape(Bg * N, H)
     return x, kg, e
@@ -252,7 +263,7 @@ def prop_head_b(x, kg, e, norm_w, out_w, w1, w2s, vlo, *, B: int, N: int, world:
 def spec_body_b(caps, ip, fp, ipb, fpb, pair, fc_s, hn_w, kp, vp, kn, Lw, norm_w, emb, vlo, out_w, w1, w2s, RK, RV, RP,
                 *, CH: int, dp: int, B: int, S: int, N: int, RS: int, mode: int, world: int, mask_id: int, eps: float,
                 window: int, tq: int, kvh: int, D: int, mm, ar, ag, bl: int = 0,
-                rimpl: str = "torch"):
+                rimpl: str = "torch", mlp_axis: str = "world"):
     """ONE batched drafter region per chunk: the context write, then (mode 1) the batched accept + proposal.
     bl > 0: DP-local slots (bl per group; other groups' rows map to scratch, draft layers run this group's rows)."""
     ctx_part_b(caps, ip, fp, fc_s, hn_w, kp, vp, kn, RK, RV, RP, CH=CH, dp=dp, eps=eps, kvh=kvh, D=D, mm=mm, ag=ag,
@@ -261,7 +272,7 @@ def spec_body_b(caps, ip, fp, ipb, fpb, pair, fc_s, hn_w, kp, vp, kn, Lw, norm_w
         return torch.zeros(B, N + 1 + S, dtype=torch.long, device=ip.device)
     x, kg, e = prop_layers_b(ipb, fpb, pair, Lw, emb, vlo, w1, RK, RV, RP, B=B, S=S, N=N, RS=RS, world=world,
                              mask_id=mask_id, eps=eps, window=window, tq=tq, kvh=kvh, D=D, mm=mm, ar=ar,
-                             bl=bl, dpn=dp, ag=ag, rimpl=rimpl)
+                             bl=bl, dpn=dp, ag=ag, rimpl=rimpl, mlp_axis=mlp_axis)
     return prop_head_b(x, kg, e, norm_w, out_w, w1, w2s, vlo, B=B, N=N, world=world, eps=eps, mm=mm, ag=ag,
                        w1rep=w1.shape[0] != emb.shape[0])
 
@@ -285,7 +296,8 @@ class BatchDrafter(Drafter):
         self.max_track = self.dpn * self.pg if self.pg else int(max_track)
         self.ring8 = RING8 if ring8 is None else bool(ring8)
         assert not (self.pg and self.ring8), "DP-local slots with FP8 rings: not built"
-        super().__init__(ops, src, n=n, window=window, kt=kt)
+        # The draft MLP is cut over the whole world, not over attn_tp: 63 MB per rank instead of 252 at C32 (hbm.py).
+        super().__init__(ops, src, n=n, window=window, kt=kt, mlp_shard=(int(ops.rank), int(ops.layout.world)))
         self.ring_impl = "torch"  # (the C1 kernel's switch; the batched one is rimpl_b)
         nki = self.pg and self.kt and self.mm == torch.bfloat16 and self.RS % 128 == 0 and \
             self.n * (self.tq // self.kvh) <= 128

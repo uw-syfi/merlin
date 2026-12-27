@@ -48,7 +48,7 @@ def kv_bytes(kv_dtype: str, global_pages: int, local_pages: int, tracks: int, wi
 # instead of 430, and the scratchpad all programs share goes from 448 to 512 MiB.
 C32_PROGRAMS_GIB = 0.472 - 6 * 56.2 / 1024
 FP32_SCRATCH_GIB = 0.0625
-DRAFT_MLP_SHARDS = 16  # attn_tp; the measured C32 hour had them over all 64 ranks
+DRAFT_MLP_SHARDS = 64  # all ranks, as in the measured C32 hour
 C32_DRAFT_MLP_GIB = (draft_mlp_bytes(DRAFT_MLP_SHARDS) - draft_mlp_bytes(64)) / GIB
 C32_PEAK = (23.426 + C32_PROGRAMS_GIB + C32_DRAFT_MLP_GIB + FP32_SCRATCH_GIB, ("fp8", 9655, 256, 10, 4096))
 C1_PEAK = (23.382 + FP32_SCRATCH_GIB, ("bf16", 1870, 64, 1, 32768))
