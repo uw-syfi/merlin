@@ -13,9 +13,9 @@ host-side regressions that caused major sim-to-real misses on 1-hour AgentX runs
    from `BatchSpecScheduler` + `KVGroup` into `NeuronOps.run_ops` (`KV_SLAB=True` v3 vs per-page
    reference), asserting bitwise parity and multi-page spill/fill batching (never collapsing back to
    slab v2's ~1.1 pages/batch).
-4. #103 / j1049 C1 subagent fan-out & #106 s16mixk cost model: verifies `agentx-c1-subagents`
-   exposes C1's concurrent-subagent plain-decode degradation and `ErgoCostConfig.c32_s16mixk()`
-   tracks slab v2 (3.5 ms/op) -> v3 (1.0 ms/op) -> bench (0.35 ms/op) paging recovery.
+4. #103 / j1049 C1 subagent fan-out & #106 served cost model: verifies `agentx-c1-subagents`
+   exposes C1's concurrent-subagent plain-decode degradation and `ErgoCostConfig.c32_served()`
+   tracks the paging recovery slab v2 (0.93 ms/page in j1048) -> v3 (0.22) -> free.
 """
 
 from __future__ import annotations
@@ -176,20 +176,21 @@ def test_pregate_c1_subagents_exposes_j1049_plain_degradation():
     assert sub_diag.interactivity_p90_tok_s < lone_diag.interactivity_p90_tok_s, (lone_diag, sub_diag)
 
 
-def test_pregate_s16mixk_cost_model_captures_slab_v2_vs_v3_recovery():
-    """#104 / #106: calibrated ErgoCostConfig.c32_s16mixk() shows monotonic recovery from j1048 slab v2
-    (3.5 ms/op) -> PR #98 slab v3 (1.0 ms/op) -> target bench rate (0.35 ms/op) under host-KV paging pressure."""
+def test_pregate_served_cost_model_captures_slab_v2_vs_v3_recovery():
+    """#104 / #106: under host-KV paging pressure the served table recovers monotonically from j1048's slab v2
+    (0.93 ms per page) -> slab v3 (0.145, the table's own rate) -> free paging."""
     trace = build_synthetic_trace("agentx-c32-pressure", seed=11)
-    # Tight global pool (384 pages across 4 groups) forces real host-KV paging during replay.
-    ov = {"global_pages": 384, "dspark_batch_global_pages": 384, "host_pages": 4096}
-    v2, d_v2 = run_replay_with_diagnostics(
-        "C32S16", trace, profile_overrides=ov, cost_overrides={"host_kv_fill_ms_per_page": 3.5, "host_kv_spill_ms_per_page": 3.5}
-    )
-    v3, d_v3 = run_replay_with_diagnostics("C32S16", trace, profile_overrides=ov)
-    bench, _ = run_replay_with_diagnostics(
-        "C32S16", trace, profile_overrides=ov, cost_overrides={"host_kv_fill_ms_per_page": 0.35, "host_kv_spill_ms_per_page": 0.35}
-    )
+    # A tight global pool forces real host-KV paging during replay: the served KV split keeps 2,000 pages per rank for
+    # the far part of long contexts, which leaves 383 for everything else.
+    ov = {"global_pages": 2384, "dspark_batch_global_pages": 2384, "host_pages": 4096}
+
+    def run(**cost):
+        return run_replay_with_diagnostics("C32S16", trace, profile_overrides=ov, cost_overrides=cost or None)
+
+    v2, d_v2 = run(host_kv_fill_ms_per_page=0.93, host_kv_spill_ms_per_page=0.93)
+    v3, d_v3 = run()
+    free, _ = run(host_kv_fill_ms_per_page=0.0, host_kv_spill_ms_per_page=0.0)
     assert d_v2.total_kv_ops > 100 and d_v3.total_kv_ops > 100, (d_v2, d_v3)
-    assert v2.tok_per_s_per_chip < v3.tok_per_s_per_chip < bench.tok_per_s_per_chip, (
-        v2.tok_per_s_per_chip, v3.tok_per_s_per_chip, bench.tok_per_s_per_chip,
+    assert v2.tok_per_s_per_chip < v3.tok_per_s_per_chip < free.tok_per_s_per_chip, (
+        v2.tok_per_s_per_chip, v3.tok_per_s_per_chip, free.tok_per_s_per_chip,
     )

@@ -16,6 +16,8 @@ Zero PyTorch or Neuron SDK imports required.
 from __future__ import annotations
 
 import hashlib
+import math
+import random
 from typing import Any
 
 from merlin.serving.ergo.dspark.accept import SpecOut
@@ -26,7 +28,7 @@ from merlin.sim.schema import StepCost, StepCostModel, StepSummary
 from .cost_model import ErgoCostConfig, ErgoCostModel
 
 
-def summarize_step_batch(batch: StepBatch, groups_total: int) -> StepSummary:
+def summarize_step_batch(batch: StepBatch, groups_total: int, after_decode: bool = False) -> StepSummary:
     """Convert a real Ergo `StepBatch` into a `merlin.sim.StepSummary`."""
     seqs = batch.seqs
     groups_busy = len({s.group for s in seqs}) if seqs else 0
@@ -55,14 +57,20 @@ def summarize_step_batch(batch: StepBatch, groups_total: int) -> StepSummary:
     max_ctx = max(ends) if ends else 0
     mean_ctx = int(sum(ends) / len(ends)) if ends else 0
 
-    fills = 0
+    fills = 0  # (both pools: the recorded steps' op counts, which the per-page cost was fitted on, hold both)
     spills = 0
     for gops in batch.ops:
         for op in gops:
-            if op[0] == "fill" and op[1] == "g":
+            if op[0] == "fill":
                 fills += 1
-            elif op[0] == "spill" and op[1] == "g":
+            elif op[0] == "spill":
                 spills += 1
+
+    ctx_of: dict[int, int] = {}
+    rows_of: dict[int, int] = {}
+    for s in decode_seqs:
+        ctx_of[s.rid] = max(ctx_of.get(s.rid, 0), s.end)
+        rows_of[s.group] = rows_of.get(s.group, 0) + 1
 
     return StepSummary(
         step_kind=step_kind,
@@ -79,6 +87,12 @@ def summarize_step_batch(batch: StepBatch, groups_total: int) -> StepSummary:
         mean_context=mean_ctx,
         host_kv_fills=fills,
         host_kv_spills=spills,
+        extra={
+            "context_tokens": sum(ctx_of.values()),  # each decoding sequence's own context, once
+            "piece_context": sum(s.end for s in prefill_seqs),
+            "max_group_rows": max(rows_of.values(), default=0),
+            "after_decode": after_decode,
+        },
     )
 
 
@@ -86,6 +100,75 @@ def _det_token(rid: int, pos: int) -> int:
     """Fast deterministic non-EOS synthetic token id for replay."""
     h = hashlib.blake2b(f"{rid}:{pos}".encode(), digest_size=4).digest()
     return 1000 + (int.from_bytes(h, "little") % 50_000)
+
+
+class AcceptProcess:
+    """Draft acceptance token by token, from the request's own history: P(accept) follows two moving averages of its
+    past outcomes. Text that drafts well (repetition, copied code) stays so across single rejections, and long outputs
+    spend most of their tokens there.
+
+    One logistic fit on the recorded verify blocks of j1048 (n = 3 / 6) and j1049 (n = 3), first half of each run's
+    requests: acceptance belongs to the model and its text, not to the profile. Free-running at n = 3 it gives 3.0-3.2
+    tokens per block on j1049's other requests (measured 3.11). A constant acceptance gives every request the same
+    speed, although tokens per block span 2.4-4.4 (p10-p90) across C32's requests, and P90 interactivity is the slow
+    tail: at C32 it read 35 % high with one constant and 10 % high with this process."""
+
+    DECAY = (0.9, 0.98)
+    START = 0.75
+    BIAS, W_SHORT, W_LONG, W_LOGIT = 1.147, 2.944, -4.559, 1.094  # the last on logit(long average)
+
+    def __init__(self, seed: int = 0) -> None:
+        self.seed = seed
+        self._state: dict[int, list] = {}  # rid -> [rng, short average, long average]
+
+    def probability(self, short: float, long: float) -> float:
+        z = self.BIAS + self.W_SHORT * short + self.W_LONG * long
+        z += self.W_LOGIT * math.log(max(long, 1e-3) / max(1.0 - long, 2e-3))
+        return 1.0 / (1.0 + math.exp(-z))
+
+    def accept(self, rid: int, n: int) -> int:
+        st = self._state.get(rid)
+        if st is None:
+            st = self._state[rid] = [random.Random(f"{self.seed}:{rid}"), self.START, self.START]
+        for k in range(n):
+            hit = st[0].random() < self.probability(st[1], st[2])
+            for i, d in enumerate(self.DECAY, 1):
+                st[i] = d * st[i] + (1.0 - d) * hit
+            if not hit:
+                return k
+        return n
+
+    def forget(self, rid: int) -> None:
+        self._state.pop(rid, None)
+
+
+class ForcedAccept:
+    """Forced acceptance (SemiAnalysis's speed-run rule): a verify block of n drafts commits a fixed mean number of
+    tokens (`lengths[n - 1]`, bonus token included) whatever the text. Error diffusion per request and draft length:
+    each block commits one of the two integers around the mean. The seed only sets where each request's diffusion
+    starts."""
+
+    LENGTHS = (1.85, 2.52, 3.06, 3.44, 3.73, 3.96, 4.07, 4.28)  # n = 1 .. 8
+
+    def __init__(self, lengths: tuple[float, ...] = LENGTHS, seed: int = 0) -> None:
+        if any(not 1.0 <= al <= n + 1 for n, al in enumerate(lengths, 1)):
+            raise ValueError(f"acceptance lengths {lengths}: length n must be within 1 .. n + 1")
+        self.lengths, self.seed = tuple(lengths), seed
+        self._owed: dict[int, dict[int, float]] = {}  # rid -> n -> accepted drafts owed so far
+
+    def accept(self, rid: int, n: int) -> int:
+        if n > len(self.lengths):
+            raise ValueError(f"no forced acceptance length for {n} drafts")
+        owed = self._owed.setdefault(rid, {})
+        if n not in owed:
+            owed[n] = random.Random(f"{self.seed}:{rid}:{n}").random()
+        owed[n] += self.lengths[n - 1] - 1.0
+        k = min(n, int(owed[n] + 1e-9))
+        owed[n] -= k
+        return k
+
+    def forget(self, rid: int) -> None:
+        self._owed.pop(rid, None)
 
 
 class ErgoSimRunner(ModelRunner):
@@ -106,6 +189,7 @@ class ErgoSimRunner(ModelRunner):
         dspark_n: int = 0,
         mean_accept_drafts: float = 2.0,
         clock: VirtualClock | None = None,
+        accept: AcceptProcess | ForcedAccept | None = None,
     ) -> None:
         self.groups = groups
         self.cost_model = cost_model or ErgoCostModel(ErgoCostConfig.c32_dspark())
@@ -128,6 +212,9 @@ class ErgoSimRunner(ModelRunner):
         self.last_cost: StepCost | None = None
         self.last_summary: StepSummary | None = None
         self._verify_counter = 0
+        self.accept = accept  # None: every block of every request accepts `mean_accept_drafts` on average
+        self._last_kind = ""
+        self._host_tier_used = False  # a page was spilled: the host tier has begun to grow
 
     def kv_capacity(self) -> dict[str, Any]:
         return dict(self.cap)
@@ -146,7 +233,10 @@ class ErgoSimRunner(ModelRunner):
         return min(n_drafts, lo + (1 if hi_now > hi_prev else 0))
 
     def step(self, batch: StepBatch) -> dict[int, Any]:
-        summary = summarize_step_batch(batch, self.groups)
+        summary = summarize_step_batch(batch, self.groups, after_decode=self._last_kind in ("decode", "verify"))
+        self._last_kind = summary.step_kind
+        self._host_tier_used = self._host_tier_used or summary.host_kv_spills > 0
+        summary.extra["host_tier_used"] = self._host_tier_used
         cost = self.timing.record_step(summary)
         self.last_summary = summary
         self.last_cost = cost
@@ -169,7 +259,7 @@ class ErgoSimRunner(ModelRunner):
             drafts = info.get("drafts")
             n = int(info.get("n", self.dspark_n or (len(drafts) if drafts else 0)))
             if drafts is not None and len(samp) > 1:
-                k = self._accept_count(len(drafts))
+                k = self.accept.accept(rid, len(drafts)) if self.accept else self._accept_count(len(drafts))
                 toks: list[int] = []
                 for idx, s in enumerate(samp):
                     if idx < k:
@@ -190,3 +280,28 @@ class ErgoSimRunner(ModelRunner):
                 next_drafts = [_det_token(rid, samp[-1].end + 1 + j) for j in range(n)]
                 out[rid] = SpecOut([tok], next_drafts)
         return out
+
+
+def build_engine(prof: Any, cost_model: StepCostModel, *, mean_accept_drafts: float = 2.0,
+                 accept: AcceptProcess | ForcedAccept | None = None, scheduler_factory: Any = None) -> tuple[ErgoSimRunner, Any]:
+    """The runner and the real scheduler of a (resolved) service profile, sharing one virtual clock."""
+    from merlin.serving.ergo.neuron.engine import layout as LY
+    from merlin.serving.ergo.service.scheduler import make_scheduler
+
+    lay = LY.get(prof.layout)
+    # As served (engine/runner.build_rank_engine): with the KV split the pool has two stripes per DP group, and each rank
+    # keeps one scratch page per pool. Without the second stripe the split is ignored and short contexts get every page.
+    cp = lay.attn_dp * (2 if lay.kv_split else 1) if lay.global_cp_over_dp else 1
+    pages_g, pages_l = prof.global_pages - 1, prof.local_pages - 1
+    split_from = (lay.kv_split_from // 128) if (lay.kv_split and lay.kv_split_from) else None
+    split_rep = lay.kv_split_rep_pages if (lay.kv_split and lay.kv_split_rep_pages) else None
+    runner = ErgoSimRunner(
+        groups=lay.attn_dp, global_pages=pages_g, local_pages=pages_l, max_seqs=prof.max_seqs,
+        cost_model=cost_model, cp=cp, split_from=split_from, split_rep=split_rep, dspark_n=prof.dspark_n,
+        mean_accept_drafts=mean_accept_drafts, accept=accept,
+    )
+    sched = (scheduler_factory or make_scheduler)(
+        prof, lay.attn_dp, pages_g, pages_l, max_seqs=prof.max_seqs, cp=cp, split_from=split_from,
+        split_rep=split_rep, clock=lambda: runner.timing.clock.now_s,
+    )
+    return runner, sched

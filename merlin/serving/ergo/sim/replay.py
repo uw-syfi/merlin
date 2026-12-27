@@ -9,13 +9,15 @@ Supports:
   - Custom JSON trace files (with optional `after_rid` / `think_s` closed-loop turn dependencies)
   - ServingStudioSim `text-generation-session-execution-v2` `.csv` trace files
 
+One-hour AgentX runs (warm-up, window, predicted cache hits): `merlin.serving.ergo.sim.agentx`.
+
 Examples:
     # Baseline C32 batched DSPARK replay with component breakdown (pure CPU, <1 s):
     python -m merlin.serving.ergo.sim.replay --profile C32 --trace agentx-mini
 
-    # A/B comparison: impact of b54630c fresh-output throttle fix + j578 flat decode v2:
+    # A/B comparison: what the flat decode kernel v2 (j578) and the 7-way shared CP read are worth on C32:
     python -m merlin.serving.ergo.sim.replay --profile C32 --trace agentx-long \\
-        --compare-cost decode_a_out_sync_bug=false,decode_cp_flat_v2=true
+        --compare-cost decode_cp_flat_v2=false,decode_cp_shared_s=1
 
     # Project a 1-chip kernel benchmark JSONL onto full 16-chip C32:
     python -m merlin.serving.ergo.sim.replay --profile C32 --trace agentx-mini \\
@@ -34,13 +36,11 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from merlin.serving.ergo.neuron.engine import layout as LY
 from merlin.serving.ergo.service import settings as S
-from merlin.serving.ergo.service.scheduler import make_scheduler
 from merlin.sim.runner import ReplaySummary
 
 from .cost_model import ErgoCostConfig, ErgoCostModel
-from .sim_runner import ErgoSimRunner
+from .sim_runner import build_engine
 
 
 @dataclass(frozen=True)
@@ -340,7 +340,6 @@ def run_replay_with_diagnostics(
     if prof.dspark_batch > 0 and prof.dspark_n > 0 and prof.dspark_batch_global_pages > 0:
         prof = replace(prof, global_pages=prof.dspark_batch_global_pages)
 
-    lay = LY.get(prof.layout)
     dspark_on = prof.dspark_n > 0
     cost_cfg = ErgoCostConfig.from_profile(profile_name, dspark_on=dspark_on)
     if cost_overrides:
@@ -349,34 +348,7 @@ def run_replay_with_diagnostics(
     for bp in bench_paths or ():
         cost_model = cost_model.with_bench_rows(bp)
 
-    cp = lay.attn_dp if lay.global_cp_over_dp else lay.attn_cp
-    split_from = (lay.kv_split_from // 128) if (lay.kv_split and lay.kv_split_from) else None
-    split_rep = lay.kv_split_rep_pages if (lay.kv_split and lay.kv_split_rep_pages) else None
-    runner = ErgoSimRunner(
-        groups=lay.attn_dp,
-        global_pages=prof.global_pages,
-        local_pages=prof.local_pages,
-        max_seqs=prof.max_seqs,
-        cost_model=cost_model,
-        chips=cost_cfg.chips,
-        cp=cp,
-        split_from=split_from,
-        split_rep=split_rep,
-        dspark_n=prof.dspark_n,
-        mean_accept_drafts=mean_accept_drafts,
-    )
-    cap = runner.kv_capacity()
-    sched = make_scheduler(
-        prof,
-        cap["groups"],
-        cap["global_pages"],
-        cap["local_pages"],
-        max_seqs=cap["max_seqs"],
-        cp=cap.get("cp", 1),
-        split_from=cap.get("split_from"),
-        split_rep=cap.get("split_rep"),
-        clock=lambda: runner.timing.clock.now_s,
-    )
+    runner, sched = build_engine(prof, cost_model, mean_accept_drafts=mean_accept_drafts)
 
     ready_queue: list[TraceEvent] = sorted((e for e in trace if e.after_rid is None), key=lambda e: (e.arrive_s, e.rid))
     waiting_dep: dict[int, list[TraceEvent]] = {}
