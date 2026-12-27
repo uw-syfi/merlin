@@ -265,7 +265,10 @@ def build_rank_engine(rank: int, layout: LayoutConfig, prof, device):
                     log=lambda *a: None)
     if hasattr(wsrc, "release"):
         wsrc.release()  # the CPU copies of the shards (the ops hold the device tensors)
-    if int(getattr(prof, "dspark_n", 0) or 0) > 0 and int(getattr(prof, "dspark_batch", 0) or 0) > 0:
+    if int(getattr(prof, "dspark_n", 0) or 0) > 0 and int(getattr(prof, "dspark_batch", 0) or 0) == 2:
+        from merlin.serving.ergo.dspark.switch import attach_switch  # lone verify <-> batched verify (C1)
+        attach_switch(ops, n=prof.dspark_n)
+    elif int(getattr(prof, "dspark_n", 0) or 0) > 0 and int(getattr(prof, "dspark_batch", 0) or 0) > 0:
         from merlin.serving.ergo.dspark.batch_drafter import attach_batch  # batched DSPARK (C32; docs/perf/dspark.md section 12)
         pg = int(getattr(prof, "dspark_track_per_group", 0) or 0) or None
         attach_batch(ops, n=prof.dspark_n, max_track=int(getattr(prof, "dspark_max_track", 32) or 32), per_group=pg)

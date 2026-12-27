@@ -3,7 +3,7 @@
 Like `ergo.service.stub.ErgoStubRunner` (outputs a deterministic function of the KV it reads, `next_token`), but:
   - global pages are ONE store shared by the DP groups (cp > 1: the scheduler's page ids are global), local pages
     per group; `kv_capacity()` reports cp = groups, so the scheduler runs CP / SP prefill / DSPARK paths;
-  - a verify block (`batch.spec` with drafts) writes every piece's token into the global pages and into the local
+  - a verify block (`batch.spec` with drafts; one per tracked request) writes every piece's token into the global pages and into the local
     ring of EVERY piece's group first (what the engine's gathered K/V write does), then checks each piece's window
     and computes its output from what its group reads;
   - the KV op "lsync" copies the owner's local pages into the helper groups';
@@ -130,7 +130,6 @@ class SpecStubRunner(ErgoStubRunner):
         for g, ops in enumerate(batch.ops):
             self._ops(g, ops)
         spec = batch.spec
-        srid, sinfo = next(iter(spec.items())) if spec else (None, None)
         by_rid: dict = {}
         for s in batch.seqs:
             by_rid.setdefault(s.rid, []).append(s)
@@ -155,7 +154,8 @@ class SpecStubRunner(ErgoStubRunner):
             if not samp:
                 continue
             toks = [next_token(self._ctx(s, s.end), self.eos_at) for s in samp]
-            if rid != srid:
+            sinfo = spec.get(rid) if spec else None
+            if sinfo is None:
                 out[rid] = toks[-1]
                 continue
             if sinfo.get("drafts") is not None:  # verify block

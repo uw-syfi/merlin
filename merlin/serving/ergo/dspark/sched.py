@@ -102,6 +102,10 @@ class DSparkScheduler(Scheduler):
         return [("lsync", r.group, moves)] if idx else []
 
     # ------------------------------------------------------------------ steps
+    def _plain(self) -> StepBatch | None:
+        """A step without a verify block (the base scheduler's)."""
+        return super().schedule()
+
     def schedule(self) -> StepBatch | None:
         self.admit()
         self._update_track()
@@ -109,7 +113,7 @@ class DSparkScheduler(Scheduler):
         n = self._n_eff(r) if r is not None else 0
         if r is None or n < 1:
             self._end_streak()
-            b = super().schedule()
+            b = self._plain()
             if b is not None and self.track is not None and any(s.rid == self.track for s in b.seqs):
                 b.spec = {self.track: {"n": self.n, "drafts": None}}
             return b
@@ -117,7 +121,7 @@ class DSparkScheduler(Scheduler):
         if not self.hrings:
             ops = self._start_streak(r)
             if ops is None:
-                b = super().schedule()
+                b = self._plain()
                 if b is not None:
                     b.spec = {r.rid: {"n": self.n, "drafts": None}}
                 return b

@@ -70,7 +70,12 @@ class BatchSpecScheduler(Scheduler):
 
     def _place(self, r, g, hit, *a, **k):
         res = super()._place(r, g, hit, *a, **k)
-        per = int(getattr(self.prof, "dspark_track_per_group", 0) or 0)
+        self._track(r)
+        return res
+
+    def _track(self, r) -> None:
+        """r becomes a tracked request with a drafter slot, if one is free."""
+        g, per = r.group, int(getattr(self.prof, "dspark_track_per_group", 0) or 0)
         if per > 0:  # DP-local drafter slots: cap per group (each group holds its own rings)
             if sum(1 for q in self.tracked if q in self.reqs and self.reqs[q].group == g) < per:
                 self.tracked.add(r.rid)
@@ -78,7 +83,6 @@ class BatchSpecScheduler(Scheduler):
         elif len(self.tracked) < int(self.prof.dspark_max_track):
             self.tracked.add(r.rid)
             self._take_slot(r.rid, range(int(self.prof.dspark_max_track)))
-        return res
 
     def _take_slot(self, rid: int, pool) -> None:
         self.slots[rid] = min(set(pool) - set(self.slots.values()))

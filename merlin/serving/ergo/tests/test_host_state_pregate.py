@@ -165,15 +165,19 @@ def test_pregate_scheduler_to_host_arena_slab_v3_batching_and_parity(monkeypatch
     assert mean_spill >= 4.0 and mean_fill >= 4.0, (mean_spill, mean_fill, spill_batches[:10], fill_batches[:10])
 
 
-def test_pregate_c1_subagents_exposes_j1049_plain_degradation():
-    """#103 / #106: agentx-c1-subagents reproduces j1049's concurrent-subagent plain-decode collapse on C1."""
+def test_pregate_c1_subagents_keep_speculating():
+    """#103 / #106: agentx-c1-subagents reproduces j1049's plain-decode collapse under concurrent subagents on the
+    lone-request path alone (dspark_batch=0); C1's batched verify steps keep nearly every decode row speculative."""
+    trace = build_synthetic_trace("agentx-c1-subagents", seed=5)
     lone_sum, lone_diag = run_replay_with_diagnostics("C1", build_synthetic_trace("single-long", seed=3))
-    sub_sum, sub_diag = run_replay_with_diagnostics("C1", build_synthetic_trace("agentx-c1-subagents", seed=5))
+    old_sum, old_diag = run_replay_with_diagnostics("C1", trace, profile_overrides={"dspark_batch": 0})
+    new_sum, new_diag = run_replay_with_diagnostics("C1", trace)
     assert lone_sum.completed_requests == 2
-    assert sub_sum.completed_requests == 10
+    assert old_sum.completed_requests == new_sum.completed_requests == 10
     assert lone_diag.plain_decode_pct < 20.0, lone_diag
-    assert sub_diag.plain_decode_pct > 25.0, sub_diag
-    assert sub_diag.interactivity_p90_tok_s < lone_diag.interactivity_p90_tok_s, (lone_diag, sub_diag)
+    assert old_diag.plain_decode_pct > 25.0, old_diag
+    assert old_diag.interactivity_p90_tok_s < lone_diag.interactivity_p90_tok_s, (lone_diag, old_diag)
+    assert new_diag.plain_decode_pct < 10.0 and new_diag.untracked_decode_seq_steps == 0, new_diag
 
 
 def test_pregate_s16mixk_cost_model_captures_slab_v2_vs_v3_recovery():

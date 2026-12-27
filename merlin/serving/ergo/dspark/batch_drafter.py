@@ -283,11 +283,13 @@ class BatchDrafter(Drafter):
     slots (or `per_group` DP-local slots per DP group when `per_group > 0`); launch / after_step take every
     tracked rid of the step (batch.spec)."""
 
+    switches = False  # dspark/switch.py: also runs a lone request's steps; its batched steps run local_attn=nkiv
+
     def __init__(self, ops, src, n: int = 3, max_track: int = 32, window: int | None = None, kt: int | None = None,
                  ring8: bool | None = None, per_group: int | None = None):
         from merlin.serving.ergo.neuron.engine.neuron_ops import FUSED_BATCHED_MSG
         lim = str(getattr(ops, "options", {}).get("local_attn", "torch"))
-        if lim in ("fused", "fusedn"):
+        if lim in ("fused", "fusedn") and not self.switches:
             raise ValueError(FUSED_BATCHED_MSG.format(lim))
         # DP-local slots (80fdcd0, verified j732-j1048): pg slots per DP group, each group's ring holds only the
         # rids it owns (spec[rid]["g"]); slot ids stay global (group g's slot j = g * pg + j = proposal row).
@@ -364,17 +366,14 @@ class BatchDrafter(Drafter):
         self.used.pop(rid, None)
         if s is None:
             return
-        RS, dev = self.RS, self.RP.device
+        RS = self.RS
         ls = self._lslot(s)
         if ls is None:  # DP-local: another group's slot — not held in this rank's ring
             pass
-        elif dev.type == "cpu":
-            self.RP[ls * RS:(ls + 1) * RS] = EMPTY
-        else:  # (device: no eager index_copy_ / slice write on the region-shared ring tensor - j498 "Can't call
-            #     ReserveSpace on shared storage"; a whole-tensor copy_ works, as reset's): read back, clear, copy in
-            rp = self.RP.cpu()
+        else:  # read back, clear the slot, write the whole tensor (no eager slice write on the device)
+            rp = self.RP.cpu().clone()
             rp[ls * RS:(ls + 1) * RS] = EMPTY
-            self.RP.copy_(rp.to(dev))
+            self._write(self.RP, rp)
         (self.free_g[s // self.pg] if self.pg else self.free).append(s)
 
     def _slot(self, rid, present=(), group: int | None = None):
@@ -554,13 +553,13 @@ class BatchDrafter(Drafter):
         fpb = self._dev(prop[1]) if prop is not None else self._dev(torch.zeros(2 * B * S * N * self.D))
         out = None
         for ip, fp, meta in calls:
-            out = ops._timed("dspark_spec_b", self.r_spec_b, caps, self._dev(ip), self._dev(fp), ipb, fpb, pair,
-                             self.fc_s, self.hn_w, self.kp, self.vp, self.kn, self.Lw, self.norm_w, ops.emb, ops.vlo,
-                             ops.out, self.w1, self.w2s, self.RK, self.RV, self.RP, CH=meta["CH"],
-                             dp=ops.layout.attn_dp, B=B, S=S, N=N, RS=self.RS, mode=meta["mode"],
-                             world=ops.layout.world, mask_id=self.mask_id, eps=self.eps, window=self.window, tq=self.tq,
-                             kvh=self.kvh, D=self.D, mm=self.mm, ar=ops.coll.ar, ag=ops.coll.ag,
-                             rimpl=self.rimpl_b, **({"bl": self.pg} if self.pg else {}))
+            out = self._launch("dspark_spec_b", self.r_spec_b, caps, self._dev(ip), self._dev(fp), ipb, fpb, pair,
+                               self.fc_s, self.hn_w, self.kp, self.vp, self.kn, self.Lw, self.norm_w, ops.emb, ops.vlo,
+                               ops.out, self.w1, self.w2s, self.RK, self.RV, self.RP, CH=meta["CH"],
+                               dp=ops.layout.attn_dp, B=B, S=S, N=N, RS=self.RS, mode=meta["mode"],
+                               world=ops.layout.world, mask_id=self.mask_id, eps=self.eps, window=self.window,
+                               tq=self.tq, kvh=self.kvh, D=self.D, mm=self.mm, ar=ops.coll.ar, ag=ops.coll.ag,
+                               rimpl=self.rimpl_b, **({"bl": self.pg} if self.pg else {}))
         self._t["launch_ms"] = (_t.perf_counter() - t0) * 1e3
         if prop is None:
             return None

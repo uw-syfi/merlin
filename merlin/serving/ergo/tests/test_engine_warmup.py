@@ -734,3 +734,52 @@ def test_batched_verify_plan_covers_every_cp_index_shape(monkeypatch, name, adap
 
 
 
+
+
+def test_c1_resumed_sp_prefill_runs_warmed_graphs():
+    """C1 sp_resume_min: SP steps that start at a prefix hit (any page-aligned position) and their short tails run
+    only graphs of the warm-up plan (0 on-demand compiles)."""
+    from merlin.serving.ergo.neuron.engine.runner import _warmup_max_ctx
+
+    prof, ops = _c1_ops()
+    cases, _ = WU.plan(prof, ops=ops, max_context=_warmup_max_ctx(prof), groups=4)
+    have = {repr(x) for c in cases for x in ops.shape_parts(c)}
+    for start in (0, 128, 512, 1024, 4096, 20480, 64512, 130048, 300032, 700032):
+        for rem in (8, 9, 40, 300, 511, 1024, 1500, 2048, 3000, 4095, 4096):
+            sizes = [rem // 4 + (1 if g < rem % 4 else 0) for g in range(4)]
+            seqs, a = [], start
+            for g, n in enumerate(sizes):
+                seqs.append(_seq(g, a, n))
+                a += n
+            miss = {repr(x) for c in ops._step_cases(seqs) for x in ops.shape_parts(c)} - have
+            assert not miss, (start, rem, sorted(miss))
+
+
+def test_c1_wide_steps_share_one_graph_set(monkeypatch):
+    """C1's steps with several rows per DP group (two or more live requests): 2 to 8 rows at any context are the one
+    32-row launch in 2-layer regions, which the warm-up covers; one row per group keeps the lone path's 8-row launch
+    in 16-layer regions. C32's launches do not change: its attention rows are its row buckets."""
+    from merlin.serving.ergo.neuron.engine import moe_kl as MK
+    from merlin.serving.ergo.neuron.engine import neuron_ops as NO
+
+    env = dict(kv.split("=", 1) for kv in S.get("C1").env.split(";") if kv)
+    monkeypatch.setattr(NO, "DECODE_ROWS", tuple(int(x) for x in env["ERGO_DECODE_ROWS"].split(",")))
+    monkeypatch.setattr(NO, "DECODE_ATTN_ROWS", tuple(int(x) for x in env["ERGO_DECODE_ATTN_ROWS"].split(",")))
+    monkeypatch.setattr(MK, "DECODE_MAX_ROWS", int(env["ERGO_MOE_DECODE_MAX_ROWS"]))  # (else: 1-layer regions)
+    prof, ops = _c1_ops()
+
+    def parts(B, ctx):
+        c = WU.case("decode", B, 1, ctx)
+        return ops.shape_key(c), {repr(x) for x in ops.shape_parts(c)}
+    wide, lone = parts(prof.dspark_n + 1, 1024), parts(1, 1024)
+    assert wide[0][0][1] == 32 and wide[0][1] == 32 and lone[0][0][1] == 8 and lone[0][1] == 1, (wide[0], lone[0])
+    assert ops.options["block"] == 16 and NO.NeuronOps.decode_block(ops, 32) == 2
+    assert NO.NeuronOps.decode_block(ops, 1) == 16
+    for ctx in (1024, 130000, 397000, 860000):
+        for B in range(2, prof.max_seqs * (prof.dspark_n + 1) + 1):
+            assert parts(B, ctx)[1] == wide[1], (B, ctx)
+        assert parts(1, ctx)[1] == lone[1], ctx
+    for rows in ((8, 32, 64), (24, 64), (32,)):  # attention rows = row buckets: nothing changes
+        monkeypatch.setattr(NO, "DECODE_ROWS", rows)
+        monkeypatch.setattr(NO, "DECODE_ATTN_ROWS", ())
+        assert all(NO.attn_bucket(n, m) == NO.bucket(n, rows) for n in range(1, rows[-1] + 1) for m in (False, True))

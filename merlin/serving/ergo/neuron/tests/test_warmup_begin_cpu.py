@@ -19,6 +19,7 @@ def _views(prof, cfg, lay):
     counts and options over tiny weights, with the device's index forms."""
     from merlin.serving.ergo.dspark.batch_drafter import attach_batch
     from merlin.serving.ergo.dspark.drafter import attach, synth_draft
+    from merlin.serving.ergo.dspark.switch import attach_switch
     from merlin.serving.ergo.neuron.engine.neuron_ops import Coll, NeuronOps
     from merlin.serving.ergo.neuron.engine.synth import Synth
 
@@ -30,7 +31,9 @@ def _views(prof, cfg, lay):
                             torch.device("cpu"), log=lambda *a: None)
             ops.cp_impl = "nki"  # the device's CP index forms (built on the host)
             src = synth_draft(cfg, window=64)
-            if prof.dspark_batch:
+            if prof.dspark_batch == 2:  # (as runner.build_rank_engine)
+                attach_switch(ops, n=prof.dspark_n, src=src, window=64)
+            elif prof.dspark_batch:
                 attach_batch(ops, n=prof.dspark_n, max_track=prof.dspark_max_track, src=src, window=64,
                              per_group=prof.dspark_track_per_group or None)
             elif prof.dspark_n:

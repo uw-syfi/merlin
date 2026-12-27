@@ -467,6 +467,10 @@ class Scheduler:
         self.reqs[r.rid] = nr
         self.waiting.appendleft(nr)
 
+    def _decode_rows(self) -> int:
+        """Requests of one DP group that decode in a step."""
+        return self.prof.max_decode_rows
+
     def _schedule_once(self) -> StepBatch | None:
         self.admit()
         pre = [[r for r in rs if r.prefilling and r.finish is None] for rs in self.running]
@@ -500,7 +504,7 @@ class Scheduler:
             if do_dec:
                 # more decoding requests than rows: the least recently decoded go first (no starvation; C1's
                 # max_decode_rows=1 with 2 requests in a group alternates them)
-                for r in sorted(dec[g], key=lambda q: q.last_dec)[:self.prof.max_decode_rows]:
+                for r in sorted(dec[g], key=lambda q: q.last_dec)[:self._decode_rows()]:
                     r.last_dec = self.step_no + 1
                     seqs.append(self._rows(r, r.pos, r.pos + 1, True))
             if do_pre and sp is None:
@@ -697,6 +701,9 @@ class Scheduler:
 
 def make_scheduler(prof, *a, **k) -> Scheduler:
     """The replica's scheduler: ergo.dspark.sched.DSparkScheduler when prof.dspark_n > 0 (docs/perf/dspark.md)."""
+    if int(getattr(prof, "dspark_batch", 0) or 0) == 2 and int(getattr(prof, "dspark_n", 0) or 0) > 0:
+        from .spec_switch import SwitchSpecScheduler  # lone verify <-> batched verify (C1)
+        return SwitchSpecScheduler(prof, *a, **k)
     if int(getattr(prof, "dspark_batch", 0) or 0) > 0 and int(getattr(prof, "dspark_n", 0) or 0) > 0:
         from .spec_batch import BatchSpecScheduler  # batched verify for concurrent requests (C32)
         return BatchSpecScheduler(prof, *a, **k)

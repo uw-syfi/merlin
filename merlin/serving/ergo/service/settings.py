@@ -47,7 +47,8 @@ class Profile:
     sp_oldest: bool = False  # run SP prefill for the oldest prefilling request even when others wait
     # DSPARK speculative decoding
     dspark_n: int = 0  # draft tokens per verify step (0 = off)
-    dspark_batch: int = 0  # > 0 (with dspark_n): batched verify for concurrent requests
+    dspark_batch: int = 0  # with dspark_n: 1 = batched verify always (C32), 2 = the lone verify path at one live
+    #                        request, batched verify at two or more (C1, service/spec_switch.py)
     dspark_max_track: int = 32  # maximum concurrent tracked requests (global rule when dspark_track_per_group == 0)
     dspark_track_per_group: int = 0  # > 0: DP-local drafter slots per DP group (replaces dspark_max_track; set
     #                                  >= max_seqs so every live sequence stays tracked; propagates
@@ -127,11 +128,18 @@ PROFILES: dict[str, Profile] = {
     # step pipelining, and pipelined DSPARK speculative decoding (n=3, 32k window).
     # global_pages: what fits under the HBM bar at the serving peak (hbm.py; 1,870 pages were measured at 23.382 GiB in
     # j1013 / j1017, before fp32 prefill planes). The frontend caps max_tokens at the KV span.
+    # sp_resume_min=1024: a prefix-hit follow-up with >= 1024 uncached tokens prefills over all 4 DP groups instead of
+    # its own group only (C32 has had this path since j672, at 2048).
+    # dspark_batch=2: with two or more live requests, one per DP group keeps speculating (batched verify blocks).
+    # The drafter keeps one ring per rank for both modes; dspark_batch=0 restores the lone path only.
     "C1": Profile("C1", runner="neuron", layout="v1cp-c32", bench_concurrency=1, max_context=1048576,
                   global_pages=hbm.fit_global_pages("C1", "bf16", 64, 1, 32768), local_pages=64, host_pages=4096,
                   max_seqs=2, prefill_chunk=1024,
-                  max_decode_rows=1, sp_prefill=True, dspark_n=3,
-                  engine_options="block=16;cp_fixed_pages=2048;moe_decode=nki;moe_prefill=nki2;"
+                  max_decode_rows=1, sp_prefill=True, sp_resume_min=1024, dspark_n=3, dspark_batch=2,
+                  dspark_track_per_group=1,
+                  dspark_batch_env="ERGO_DECODE_ROWS=1,32,64,256,1024;ERGO_MOE_DECODE_1PASS=1;"
+                                   "ERGO_MOE_DECODE_MAX_ROWS=32;ERGO_CP_SHARED_S=4",
+                  engine_options="block=16;block_rows=32:2;cp_fixed_pages=2048;moe_decode=nki;moe_prefill=nki2;"
                                  "block_prefill=1;local_attn=fused",
                   env="ERGO_MOE_ONE_COPY=1;ERGO_DECODE_ROWS=1,8,64,256,1024;ERGO_DECODE_ATTN_ROWS=8,64,256,1024;"
                       "ERGO_GATE_PRE=1;ERGO_PIPELINE=1;ERGO_DSPARK_WINDOW=32768;ERGO_DSPARK_AHEAD=1"),
