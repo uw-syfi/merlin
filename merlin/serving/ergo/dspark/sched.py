@@ -21,7 +21,8 @@ tokens plain greedy decoding gives).
 from __future__ import annotations
 
 from merlin.serving.ergo.neuron.engine.batch import FEED, PAGE_TOKENS as PAGE, RING_PAGES, SeqRows, StepBatch, window_first_page
-from merlin.serving.ergo.service.scheduler import Scheduler
+from merlin.serving.ergo.service.kvcache import OutOfPages
+from merlin.serving.ergo.service.scheduler import Scheduler, _NeedPages
 
 from .accept import AcceptPlan, SpecOut, accept_len, committed
 
@@ -121,7 +122,15 @@ class DSparkScheduler(Scheduler):
                     b.spec = {r.rid: {"n": self.n, "drafts": None}}
                 return b
             extra = ops
-        return self._verify_step(r, n, extra)
+        try:
+            return self._verify_step(r, n, extra)
+        except (_NeedPages, OutOfPages) as e:  # as Scheduler.schedule: preempt and build the step again
+            # (r can hold more than it reserved: a prompt that leaves a cached one between two cached windows is
+            # computed again, and KVGroup.insert then pins the cached copies of the shared pages too)
+            if not self.prof.preempt_oop:
+                raise OutOfPages(str(e)) from None
+            self._preempt(r)  # (ends the streak and drops its drafts: the next step is a prefill)
+            return self.schedule()
 
     def _verify_step(self, r, n: int, extra: list) -> StepBatch:
         G = self.groups
@@ -187,7 +196,10 @@ class DSparkScheduler(Scheduler):
             cap = self.lres if g == r.group else self.spec_lres
             if len(set(ring) | set(range(lbase, last + 1))) > cap:
                 return None
-        self._alloc_g(r, last)
+        try:
+            self._alloc_g(r, last)
+        except _NeedPages:
+            return None  # drain: `schedule` preempts
         seqs = []
         for t, g in enumerate(used):
             ring = r.ring if g == r.group else self.hrings[g]

@@ -570,7 +570,10 @@ class Scheduler:
             if n >= r.max_tokens or r.L + n >= self.prof.max_context:
                 continue  # `inflight` gives its last token
             r.last_dec = self.step_no + 1
-            seqs.append(self._rows(r, s.end, s.end + 1, True, feed=True))
+            try:
+                seqs.append(self._rows(r, s.end, s.end + 1, True, feed=True))
+            except (_NeedPages, OutOfPages):
+                return None  # drain: `schedule` preempts
         if not seqs:
             return None
         self.step_no += 1

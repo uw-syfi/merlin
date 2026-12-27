@@ -16,6 +16,7 @@ from merlin.serving.ergo.dspark.stub import EOS, SpecStubRunner, expected
 from merlin.serving.ergo.neuron.engine.batch import StepBatch
 from merlin.serving.ergo.service import settings as S
 from merlin.serving.ergo.service.scheduler import Scheduler, make_scheduler
+from merlin.serving.ergo.service.steploop import StepLoop
 
 G, GP, LP = 4, 64, 48
 
@@ -186,3 +187,29 @@ def test_dspark_pipelined_steploop_runs_serial_and_matches():
         assert outs[0] == expected(p0, 50, stop_on_eos=False) and outs[1] == expected(p1, 12, stop_on_eos=False)
         assert sched.stats["spec_steps"] > 0
         _invariants(sched)
+
+
+@pytest.mark.parametrize("ahead", [False, True])
+@pytest.mark.parametrize("n", [3, 0])
+def test_out_of_pages_in_a_streak_preempts(n, ahead):
+    """The second prompt leaves the cached first one after 13 of 16 pages, where no window is cached: it is computed
+    again, and the cached copies stay pinned, so its 17th page finds the pool full. The request is preempted and goes on
+    with the same tokens."""
+    rng = random.Random(7)
+    a = [rng.randrange(1000, 60000) for _ in range(2048)]
+    b = a[:13 * 128] + [rng.randrange(1000, 60000) for _ in range(2048 - 13 * 128)]
+    prof = replace(_prof(n), global_pages=8, host_pages=0)
+    sched = make_scheduler(prof, G, 8, LP, max_seqs=3, cp=G)
+    sched.ahead = ahead
+    loop = StepLoop(SpecStubRunner(G, 8, LP, 3, n=3), ahead)
+    outs = {0: [], 1: []}
+    for rid, p in enumerate((a, b)):
+        sched.add(rid, p, 40, ignore_eos=True)
+        for _ in range(400):
+            for r, tok, _, _ in loop.tick(sched):
+                outs[r].append(tok)
+            if sched.idle() and not loop.busy():
+                break
+        assert outs[rid] == expected(p, 40, stop_on_eos=False)
+    assert sched.stats["preempted"] == 1
+    _invariants(sched)
