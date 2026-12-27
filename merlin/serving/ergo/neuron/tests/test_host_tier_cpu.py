@@ -149,15 +149,15 @@ def test_c32_reserves_its_whole_tier(monkeypatch):
     p = S.get("C32")
     env = dict(i.split("=", 1) for i in p.env.split(";"))
     assert env["ERGO_KV_SLAB"] == "1" and "THP_MEM_ALLOC_ENABLE" not in env
-    assert (p.host_pages, p.host_local_pages) == (24576, 1536) and p.host_local_pages % WINDOW_PAGES == 0
+    assert (p.host_pages, p.host_local_pages) == (20000, 1260) and p.host_local_pages % WINDOW_PAGES == 0
     page = dict(g=16 * NO.PAGE * 2 * 132, l=48 * NO.PAGE * 2 * 256)
     gib = 64 * (p.host_pages * page["g"] + p.host_local_pages * page["l"]) / HT.GIB
-    assert gib == 1080
+    assert 880 < gib < 881  # before rounding up to chunks
     ops = NO.NeuronOps.__new__(NO.NeuronOps)
     monkeypatch.setattr(NO, "KV_SLAB", False)
     assert ops.host_tier_slots(p) == {}
     monkeypatch.setattr(NO, "KV_SLAB", True)
-    assert ops.host_tier_slots(p) == dict(g=24576, l=1536)
+    assert ops.host_tier_slots(p) == dict(g=20000, l=1260)
 
 
 def test_the_counters_reach_the_state(monkeypatch):

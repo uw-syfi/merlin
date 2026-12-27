@@ -159,7 +159,7 @@ C32_GLOBAL_PAGES = hbm.fit_global_pages("C32", "fp8", C32_LOCAL_PAGES, C32_TRACK
 PROFILES["C32S16"] = replace(
     PROFILES["C32B8"], name="C32S16", max_seqs=16, local_pages=C32_LOCAL_PAGES, dspark_track_per_group=C32_TRACKS,
     global_pages=C32_GLOBAL_PAGES, dspark_batch_global_pages=C32_GLOBAL_PAGES,
-    host_local_pages=1536,  # (the recorded AgentX hour's fullest group held 1,091)
+    host_pages=20000, host_local_pages=1260,  # 884 GiB of a 2 TB host, not 1,087; j1048's replay loses no fill
 )
 
 

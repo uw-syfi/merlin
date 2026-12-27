@@ -36,7 +36,7 @@ All 64 LNC2 cores form a single replica:
 | Setting | `C32` (Default Throughput, `s16mixk`) | `C32B8` (8-Slot E4M1 Fallback) | `C1` (Latency) |
 |---|---|---|---|
 | Layout | `v1cpsg8-c32-e4m1-s2000` (6-bit E4M1 experts, FP8 global KV, 256k gated split) | `v1cpsg8-c32-e4m1-s2000` (6-bit E4M1 experts, FP8 global KV) | `v1cp-c32` (FP8 experts, BF16 global KV) |
-| KV Pools (dev / host) | `6943` global, `256` local / `24576` host (`1536` local) | `10400` global, `128` local / `24576` host | `1844` global, `64` local / `4096` host |
+| KV Pools (dev / host) | `6943` global, `256` local / `20000` host (`1260` local) | `10400` global, `128` local / `24576` host | `1844` global, `64` local / `4096` host |
 | Concurrency / Slots | `max_seqs=16`/group (`64` replica), `dspark_track_per_group=16`, `max_decode_rows=8` | `max_seqs=8`/group (`32` replica), `dspark_track_per_group=10`, `max_decode_rows=8` | `max_seqs=2`/group, `max_decode_rows=1` |
 | Engine Options | `block=1`, `block_rows=32:2`, `pre_rowcoll=1`, `cp_fixed_pages=2048`, `cp_prefill_flat=2`, `moe_decode=nki`, `moe_prefill=nki2`, `local_attn=nkiv` | Same as `C32` except `local_attn=torch` | `block=16`, `cp_fixed_pages=2048`, `moe_decode=nki`, `moe_prefill=nki2`, `local_attn=fused` |
 | Scheduler & Spec | `sp_prefill`, `sp_oldest`, `sp_resume_min=2048`, `admit_hit_first`, `admit_dedup`, `admit_skip_s=600`, `decode_target_ms=600`, `prefill_seqs_per_group=1`, `dspark_n=6`, `dspark_batch=1`, `dspark_adaptive=True` | Same as `C32` with `dspark_adaptive=False` (fixed `n=6`) | `sp_prefill`, `dspark_n=3`, `ERGO_PIPELINE=1`, `ERGO_DSPARK_AHEAD=1`, `ERGO_GATE_PRE=1` |
