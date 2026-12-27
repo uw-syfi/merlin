@@ -104,6 +104,11 @@ class SwitchDrafter(BatchDrafter):
         bad = [f"written pattern: {e}" for e in ring_errors(self, pos, pat)] if mine else []
         self._bcast(src)
         bad += [f"broadcast: {e}" for e in ring_errors(self, pos, pat)]
+        self._bcast(0)  # (order, on a full queue: a broadcast on a broadcast, then the clear at once)
+        self._bcast(src)
+        self.reset()
+        if bool((self.RP.cpu() != EMPTY).any()):
+            bad.append("reset right after a broadcast: positions left")
         for t in (*self.RK, *self.RV):
             self._write(t, torch.zeros(t.shape, dtype=t.dtype))
         self.reset()
