@@ -4,13 +4,15 @@
 
 The request is the evaluator's determinism request (reference/oracle/code_fib.json: 71 prompt tokens, so it is never cached; 256
 output tokens). tools/determinism_hook records every step's fed tokens, pages, drafter slot, and per-shard top logits.
-Arms, in order (n = repeats):
-  fresh   3  after one /admin/reset; pages and drafter slots move between repeats, stale content is the request's own
-  used   10  after 24 long concurrent and 24 short lone requests: dirty pages, recycled drafter slots (as in the check)
+By default the four arms of DEFAULT run, which show whether a lone request repeats and why its proposals may not (j5: they
+followed the drafter slot, and the slot was the number of requests served before). Arms (n = repeats):
+  fresh   6  after one /admin/reset; pages and drafter slots move between repeats, stale content is the request's own
+  used   10  after 16 long concurrent and 8 short lone requests: dirty pages and rings (as in the check)
   reset  10  /admin/reset before EACH repeat: same pages, slot, request id, zeroed KV pools and draft ring
-  n3      3  3-draft verify blocks, no reset        } same tokens in, other row alignment: what alignment alone does
+  n3      6  3-draft verify blocks, no reset        } same tokens in, other row alignment: what alignment alone does
   plain   3  one row per step (no speculation)      }
-  lused   3  as used,  with every layer's output read back (locates the first differing layer)
+  lused   6  as used, with every target layer and the draft layers read back (locates the first differing layer)
+  slots   6  drafter slots 0 .. 5 forced, draft layers read back: what the slot alone does to the proposals
   lreset  3  as reset, with every layer's output read back
 
 Meanings, fixed before the run (VERDICTS): a bit difference is a difference of any recorded value while the fed rows are equal.
@@ -22,6 +24,9 @@ Meanings, fixed before the run (VERDICTS): a bit difference is a difference of a
   no bit differs in any arm      -> not reproduced: the trigger is outside this sequence; nothing is settled.
   only drafts differ (target values equal while the fed rows were equal)
                                  -> the drafter is the origin, the target only follows the other alignment.
+  slots: expected to differ, not a fault by itself. The first differing record names the origin: ring entries -> the context
+         write; "noar" -> the first layer's matmuls / ring attention; "one" but not "noar" -> its attn_tp all-reduces;
+         "full" only -> a later layer; none of them but other drafts -> the LM head / Markov steps.
 Size: "small" = first difference < 1 % (L2 of the row, relative) and a top-2 gap <= 1.5 where the token flips; "large" = first
 difference > 10 % or gap >= 5 (the evaluator's calibration: no correct engine flips at 5). Anything between is "unclear".
 The gap is top-1 minus the best of the OTHER 63 vocab shards: a runner-up in the same shard is not seen.
@@ -44,10 +49,11 @@ ROOT = Path(__file__).resolve().parents[4]
 HOOK = Path(__file__).resolve().parent / "determinism_hook"
 REF = ROOT / ".vibesys/evaluators/ergo/reference/oracle/code_fib.json"
 MODEL = "Amazon-FMR/Ergo"
-#        name, repeats, reset before each, layers, scheduling
-ARMS = [("fresh", 3, False, False, "served"), ("used", 10, False, False, "served"), ("reset", 10, True, False, "served"),
-        ("n3", 3, False, False, "n3"), ("plain", 3, False, False, "plain"), ("lused", 3, False, True, "served"),
-        ("lreset", 3, True, True, "served")]
+#        name, repeats, reset before each, layers (target and draft), scheduling
+ARMS = [("fresh", 6, False, False, "served"), ("n3", 6, False, False, "n3"), ("used", 10, False, False, "served"),
+        ("reset", 10, True, False, "served"), ("plain", 3, False, False, "plain"), ("lused", 6, False, True, "served"),
+        ("lreset", 3, True, True, "served"), ("slots", 6, False, False, "served")]
+DEFAULT = "fresh,n3,lused,slots"
 SMALL_REL, SMALL_GAP, LARGE_REL, LARGE_GAP = 0.01, 1.5, 0.1, 5.0
 
 
@@ -60,7 +66,7 @@ def fed(step):
 def compare(a, b):
     """An arm's first run a and a later run b (b's layer records hold the difference from a). Two runs' step records -> the first bit difference on equal inputs, the first step fed differently, the first token
     flip. After the first token flip or other feed the runs are not comparable step by step, so the walk stops there."""
-    out = dict(bits=None, feed=None, max_top_delta=0.0)
+    out = dict(bits=None, feed=None, max_top_delta=0.0, draft=None)
     for t, (x, y) in enumerate(zip(a, b)):
         if fed(x) != fed(y):
             sx, sy = fed(x), fed(y)
@@ -75,6 +81,12 @@ def compare(a, b):
                                        attention_differs=lx.get("attn") != ly.get("attn"),
                                        rel=max(ly["rel"][r] for r in bad), peak=max(ly["peak"][r] for r in bad))
                     break
+        if out["draft"] is None:
+            bad = [ly["i"] for lx, ly in zip(x.get("draft") or [], y.get("draft") or []) if lx["x"] != ly["x"]]
+            ring = x.get("ring") != y.get("ring")
+            if bad or ring:
+                out["draft"] = dict(step=t, ring_differs=ring, differs=bad,
+                                    rel={ly["i"]: max(ly["rel"]) for ly in y["draft"] if ly["i"] in bad})
         for hx, hy in zip(x["head"], y["head"]):
             out["max_top_delta"] = max(out["max_top_delta"], abs(hx[3] - hy[3]))
             if out["bits"] is None and hx[6] != hy[6]:
@@ -119,26 +131,39 @@ def size(arms):
     return "unclear"
 
 
-def verdict(S):
-    def differs(*names):
-        return any(S[n]["bits"] or S[n]["drafts_first"] or S[n]["texts"] > 1 for n in names if n in S)
+def draft_origin(arm):
+    """Where the draft layers first differ between an arm's repeats (DOC: slots)."""
+    ds = [c["draft"] for c in arm["pairs"] if c.get("draft")]
+    if not ds:
+        return "LM head / Markov steps" if arm["drafts_first"] else None
+    d = min(ds, key=lambda d: d["step"])
+    if d["ring_differs"]:
+        return "context write (ring entries)"
+    return {"noar": "first layer before its all-reduce", "one": "first layer's all-reduce"}.get(d["differs"][0], "a later layer")
 
-    for n in ("reset", "used", "fresh"):
-        if n not in S:
-            return dict(verdict="incomplete", missing=n)
-    if differs("reset", "lreset"):
-        arms = [S[n] for n in ("reset", "lreset") if n in S]
+
+def verdict(S):
+    def differs(names):
+        return [n for n in names if n in S and (S[n]["bits"] or S[n]["drafts_first"] or S[n]["texts"] > 1)]
+
+    out = dict(slot_origin=draft_origin(S["slots"])) if "slots" in S else {}
+    bad = differs(("reset", "lreset"))
+    if bad:
+        arms = [S[n] for n in bad]
         if not any(a["bits"] for a in arms):
-            return dict(verdict="drafter not repeatable on equal state; target values equal", size=None)
+            return dict(out, verdict="drafter not repeatable on equal state; target values equal", size=None)
         z = size(arms)
-        return dict(verdict={"small": "device rounding differs on equal inputs and state",
-                             "large": "wrong data on equal inputs and state (race or clobbered buffer)"}.get(
-                                 z, "device not repeatable on equal state; size unclear"), size=z)
-    if differs("fresh", "used", "lused"):
-        return dict(verdict="BUG: output depends on leftover state",
-                    where="page or slot ids" if differs("fresh") else "stale content or slot reuse",
-                    size=size([S[n] for n in ("fresh", "used", "lused") if n in S]))
-    return dict(verdict="not reproduced: nothing settled", size=None)
+        return dict(out, verdict={"small": "device rounding differs on equal inputs and state",
+                                  "large": "wrong data on equal inputs and state (race or clobbered buffer)"}.get(
+                                      z, "device not repeatable on equal state; size unclear"), size=z)
+    seen = [n for n in ("fresh", "used", "lused", "n3", "plain") if n in S]
+    bad = differs(seen)
+    if bad:
+        by = "target" if any(S[n]["bits"] for n in bad) else "drafter proposals"
+        return dict(out, verdict="BUG: output depends on leftover state", arms=bad, origin=by, size=size([S[n] for n in bad]))
+    if not seen:
+        return dict(out, verdict="incomplete", size=None)
+    return dict(out, verdict="repeatable: every repeat equal in " + ", ".join(seen), size=None)
 
 
 # ------------------------------------------------------------------------------------------------ the service
@@ -167,8 +192,8 @@ def main() -> int:
     ap.add_argument("--out", default=os.environ.get("VIBESYS_ARTIFACTS_DIR", "logs/determinism"))
     ap.add_argument("--ckpt", default="/scratch/models/ergo/fp8-row-kn")
     ap.add_argument("--dspark", default="/scratch/models/ergo/dspark")
-    ap.add_argument("--arms", default=",".join(a[0] for a in ARMS))
-    ap.add_argument("--ready-timeout", type=float, default=2400)
+    ap.add_argument("--arms", default=DEFAULT)
+    ap.add_argument("--ready-timeout", type=float, default=3000)
     a = ap.parse_args()
     out = Path(a.out).resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -184,11 +209,11 @@ def main() -> int:
     proc = subprocess.Popen([sys.executable, "-m", "merlin.serving.ergo.service", "--profile", "C32", "--host", "127.0.0.1",
                              "--port", str(port), "--log-dir", str(out / "service"), "--meta-dir", a.ckpt],
                             cwd=str(ROOT), env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
-    res = dict(arms={}, seconds={})
+    res, loaded = dict(arms={}, seconds={}), False
 
-    def ctl(tag, layers=False, sched="served"):
+    def ctl(tag, layers=False, sched="served", draft=False, slot=None):
         tmp = out / "ctl.tmp"
-        tmp.write_text(json.dumps(dict(tag=tag, layers=layers, sched=sched)))
+        tmp.write_text(json.dumps(dict(tag=tag, layers=layers, sched=sched, draft=draft, slot=slot)))
         tmp.replace(out / "ctl.json")
 
     def save():
@@ -226,18 +251,19 @@ def main() -> int:
             t1 = time.time()
             if name == "fresh":
                 assert post(base, "/admin/reset", {})["reset"]
-            if name == "used":
+            if name in ("used", "lused") and not loaded:
+                loaded = True
                 ctl(None)
-                with cf.ThreadPoolExecutor(24) as ex:
-                    list(ex.map(lambda i: ask(base, filler(i, 400), 24), range(24)))
-                for i in range(24):
+                with cf.ThreadPoolExecutor(16) as ex:
+                    list(ex.map(lambda i: ask(base, filler(i, 200), 16), range(16)))
+                for i in range(8):
                     ask(base, filler(1000 + i, 3), 4)
             runs = []
             for k in range(reps):
                 if reset:
                     assert post(base, "/admin/reset", {})["reset"]
                 tag = f"{name}/{k}"
-                ctl(tag, layers, sched)
+                ctl(tag, layers, sched, draft=layers or name == "slots", slot=k if name == "slots" else None)
                 r = ask(base, prompt, n)
                 r["steps"] = steps(tag)
                 ctl(None)
@@ -251,12 +277,15 @@ def main() -> int:
                       "gpages", first["gpages"], "same text as first", r["ids"] == runs[0]["ids"], flush=True)
             S = arm_summary(runs, L)
             S["ids"], S["texts_first"] = [r["ids"] for r in runs], runs[0]["text"]
+            S["draft_origin"] = draft_origin(S)
             S["placement"] = [[r["steps"][-1][k] for k in ("lpages", "gpages", "slot_before")] for r in runs]
             res["arms"][name], res["seconds"][name] = S, round(time.time() - t1, 1)
-            print("ARM", name, json.dumps({k: S[k] for k in ("n", "texts", "bits", "drafts_first", "flips")}), flush=True)
+            print("ARM", name, json.dumps({k: S[k] for k in ("n", "texts", "bits", "drafts_first", "flips",
+                                                                    "draft_origin")}), flush=True)
             for c in S["pairs"]:
-                print("   ", json.dumps({k: c[k] for k in ("bits", "feed", "max_top_delta")}), flush=True)
-            save()
+                print("   ", json.dumps({k: c[k] for k in ("bits", "feed", "draft", "max_top_delta")}), flush=True)
+            res["verdict"] = verdict(res["arms"])
+            save()  # (the read-back regions of the later arms take device memory: keep what is known so far)
         # alignment alone: do the first texts of the served / n3 / plain arms differ, and where
         A = res["arms"]
         if "used" in A:

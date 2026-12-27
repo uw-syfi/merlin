@@ -1,13 +1,20 @@
 """Recorder of tools/determinism_probe.py, loaded through PYTHONPATH into the service's processes; no served file changes.
 
-With ERGO_DET_DIR set it wraps, in the engine's rank 0 only:
+With ERGO_DET_DIR set it wraps, in the engine's rank 0 only (BatchDrafter.launch: on every rank):
 - NeuronOps._head_tokens: the sampled rows' per-shard (max, argmax), which the service reads back anyway, are logged: no
   extra device access. One JSON line per step to <dir>/steps.jsonl.
 - NeuronOps.layer: only while the control file asks for "layers": reads the rows of this rank's DP group back after every
   layer and logs per row a CRC and the relative L2 and largest-element difference from the same step and layer of the arm's
   first repeat (tag "<arm>/0", kept in host memory). This synchronises the device per layer.
 - BatchSpecScheduler._adaptive: the control file can force plain rows ("plain") or 3-draft blocks ("n3") for a lone request.
-The control file is <dir>/ctl.json, {"tag": str, "layers": bool, "sched": "served" | "n3" | "plain"}, read once per step.
+- BatchSpecScheduler._place: "slot": k puts the next request in its group's drafter slot k.
+- BatchDrafter.launch: while the control file asks for "draft", every rank also runs the draft layers (`prop_layers_b`, the served
+  body) on the step's inputs as three further regions, and rank 0 records the request's rows: "noar" = the first layer without its
+  attn_tp all-reduces, "one" = the first layer, "full" = all layers; every 8th step also a CRC of the slot's ring entries.
+  The request to do so rides in batch.spec, so all ranks agree. The regions are separate programs: the same body, not
+  necessarily the same compiled code as the served one.
+The control file is <dir>/ctl.json, {"tag": str, "layers": bool, "draft": bool, "slot": int | null, "sched": "served" | "n3" |
+"plain"}, read once per step by rank 0.
 """
 import importlib.abc
 import importlib.machinery
@@ -18,6 +25,7 @@ import zlib
 
 DIR = os.environ.get("ERGO_DET_DIR")
 OPS, SCHED = "merlin.serving.ergo.neuron.engine.neuron_ops", "merlin.serving.ergo.service.spec_batch"
+DRAFT = "merlin.serving.ergo.dspark.batch_drafter"
 
 
 def ctl():
@@ -37,8 +45,8 @@ def record(self, d, i, rows):
     """{i, x: CRC per row, rel / peak: per row vs the arm's first repeat (None: it had no such rows)}."""
     arm, _, k = d["tag"].partition("/")
     if k == "0":
-        if d["t"] == 0 and i == -1:
-            self._det_ref = {}  # one arm at a time
+        if self.__dict__.get("_det_arm") != arm:
+            self._det_arm, self._det_ref = arm, {}  # one arm at a time
         self._det_ref[arm, d["t"], i] = rows.clone()
     ref = self._det_ref.get((arm, d["t"], i))
     out = dict(i=i, x=[crc(r) for r in rows], rel=None, peak=None)
@@ -119,10 +127,77 @@ def wrap_sched(module):
                 return adaptive(self, b, n, module.ADAPT_SHORT + 1, spec)
         return adaptive(self, b, n, budget, spec)
 
-    cls._adaptive = adaptive_
+    place, schedule = cls._place, cls.schedule
+
+    def place_(self, r, g, hit, *a, **k):
+        res = place(self, r, g, hit, *a, **k)
+        want = ctl().get("slot")
+        if want is not None:
+            self.slots[r.rid] = g * int(self.prof.dspark_track_per_group) + int(want)
+        return res
+
+    def schedule_(self):
+        b = schedule(self)
+        if b is not None and b.spec and ctl().get("draft"):
+            for info in b.spec.values():
+                info["det"] = True
+        return b
+
+    cls._adaptive, cls._place, cls.schedule = adaptive_, place_, schedule_
 
 
-WRAP = {OPS: wrap_ops, SCHED: wrap_sched}
+def wrap_draft(module):
+    import inspect
+    import torch
+    cls, layers = module.BatchDrafter, module.prop_layers_b
+    launch = cls.launch
+    nki = "rimpl" in inspect.signature(layers).parameters
+
+    def served(*a, ar, **k):
+        return layers(*a, ar=ar, **k)[0]
+
+    def noar(*a, ar, **k):
+        return layers(*a, ar=lambda t, name: ar(t, name) if name == "world" else t, **k)[0]
+
+    def fn(self, name):
+        fs = self.__dict__.setdefault("_det_fns", {})
+        if name not in fs:
+            f = noar if name == "noar" else served
+            if str(self.ops.dev) != "cpu":
+                from libtorch_neuronx_lite.compile.native_backend import register
+                f = torch.compile(f, backend=register(), fullgraph=True, dynamic=False)
+            fs[name] = f
+        return fs[name]
+
+    def launch_(self, eng, batch, step, pair, prev=None):
+        h = launch(self, eng, batch, step, pair, prev)
+        if h is None or not any(isinstance(i, dict) and i.get("det") for i in batch.spec.values()):
+            return h
+        ops, (ipb, fpb, B, rows, _, _) = self.ops, h[2]
+        d = ops.__dict__.get("_det") if ops.rank == 0 else None
+        ipb, fpb, N = self._dev(ipb), self._dev(fpb), self.n
+        for name, n in (("noar", 1), ("one", 1), ("full", len(self.Lw))):
+            x = ops._timed("det_" + name, fn(self, name), ipb, fpb, pair, self.Lw[:n], ops.emb, ops.vlo, self.w1, self.RK[:n],
+                           self.RV[:n], self.RP, B=B, S=N + 1, N=N, RS=self.RS, world=ops.layout.world, mask_id=self.mask_id,
+                           eps=self.eps, window=self.window, tq=self.tq, kvh=self.kvh, D=self.D, mm=self.mm, ar=ops.coll.ar,
+                           ag=ops.coll.ag, dpn=ops.layout.attn_dp, **({"bl": self.pg} if self.pg else {}),
+                           **({"rimpl": self.rimpl_b} if nki else {}))
+            if d is not None:
+                b = rows[0][0]
+                d.setdefault("draft", []).append(record(ops, d, name, x.cpu().view(B, N, -1)[b]))
+        if d is not None and d["t"] % 8 == 0 and self._lslot(self.slot_of[rows[0][1]]) is not None:
+            o = self._lslot(self.slot_of[rows[0][1]]) * self.RS
+            pos = self.RP.cpu()[o:o + self.RS - 1]
+            at = o + torch.nonzero(pos >= 0)[:, 0]
+            at = at[pos[at - o].argsort()]
+            K, V = self.RK[0].cpu(), self.RV[0].cpu()
+            d["ring"] = [len(at), crc(self.RP.cpu()[at]), crc(K[..., at] if self.kt else K[at]), crc(V[at])]
+        return h
+
+    cls.launch = launch_
+
+
+WRAP = {OPS: wrap_ops, SCHED: wrap_sched, DRAFT: wrap_draft}
 
 
 class _Loader(importlib.abc.Loader):
