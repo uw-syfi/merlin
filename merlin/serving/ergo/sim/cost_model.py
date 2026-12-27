@@ -134,6 +134,14 @@ class ErgoCostConfig:
     # ── Measured anchor ───────────────────────────────────────────────────────
     law: str = ""  # "c32" | "c1": anchor on the measured StepLaw; "" = components only (tables of older configurations)
     prefill_interleave_ms: float = 0.0  # extra per prefill step that follows a decode step (see c32_served)
+    # Served code newer than the law's runs: added to every step of the kind (c32_served says what each one is).
+    prefill_added_ms: float = 0.0
+    decode_added_ms: float = 0.0
+    decode_ms_per_mtok: float = 0.0  # > 0: replaces the law's context slope of a decode step
+    # Direct memory compaction on the host (see c32_compaction): from the replica's first spill on.
+    compaction: bool = False
+    compaction_prefill_ms: float = 235.0  # per prefill step
+    compaction_ms_per_page: float = 0.27  # per spilled or filled page
 
     @classmethod
     def c32_plain(cls) -> "ErgoCostConfig":
@@ -165,16 +173,20 @@ class ErgoCostConfig:
     def c32_served(cls) -> "ErgoCostConfig":
         """The served C32 profile (E4M1, 16 slots per group, adaptive n = 3 / 6, nkiv, block_rows 32:2, KV slab v3).
 
-        Paging: j1048's bursts cost 0.74 ms per page over the window (slab v2; j1033's per-page path 0.61); slab v3 ran
-        one rank's op stream in 3.0 s against 10.2 s, so 0.74 x 0.294 = 0.22. No v3 run at 64 ranks exists: the host
-        copies contend across ranks, so 0.2-0.74 is the honest range.
+        Paging: 0.145 ms per page is the 64-rank paging bench of slab v3. It allocates the host tier outside the timed
+        part, so it cannot show what growing the tier inside a step costs (c32_compaction).
 
         A prefill step that follows a decode step takes longer than one that follows a prefill step (the law's case):
         +31 to +82 ms in every recorded C32 run but one (c32_j1048).
 
         The law's runs predate the pipelined prefill MoE loop (#102): one served layer takes 6.16 ms with it and 7.01
         without at 4,096 rows (device bench 4b625f4c), so a full prefill step is 63 x 0.85 x 0.9 = 48 ms shorter here
-        than the law. That gain was measured on a layer alone, not in a step, and not on C1 (left out there)."""
+        than the law. That gain was measured on a layer alone, not in a step, and not on C1 (left out there).
+
+        Code newer than the law, C32 only: the 34 cold primers of the one-hour baseline took about 60 ms per prefill step
+        more than the law (fp32 sums and whatever else changed; up to 20 s of late graph loads are in it). The decode
+        step's +10 ms (fp32 sums, 32k window) and its context slope of 11.1 ms per 1M tokens are ESTIMATES: no trace of a
+        run with this code exists."""
         return cls(
             name="ergo-c32-served",
             prefill_lnc_balance=True,
@@ -188,9 +200,12 @@ class ErgoCostConfig:
             dspark_batched=True,
             host_gap_decode_ms=7.8,
             host_gap_prefill_ms=7.8,
-            host_kv_fill_ms_per_page=0.22,
-            host_kv_spill_ms_per_page=0.22,
+            host_kv_fill_ms_per_page=0.145,
+            host_kv_spill_ms_per_page=0.145,
             prefill_interleave_ms=40.0,
+            prefill_added_ms=60.0,
+            decode_added_ms=10.0,
+            decode_ms_per_mtok=11.1,
             # One served prefill MoE layer alone, back to back on 64 ranks with recorded skew: 6.16 / 5.03 / 4.51 ms at
             # 4,096 / 2,048 / 1,024 valid rows (device bench 4b625f4c), = 3.95 + 2.21 x rows / 4,096. Only that sum is
             # measured, not the split below; the whole step stays the law's. (The older tables' 14.7 ms is j540's.)
@@ -203,15 +218,30 @@ class ErgoCostConfig:
 
     @classmethod
     def c32_law(cls) -> "ErgoCostConfig":
-        """The configuration C32_LAW was measured on: the served one without the pipelined prefill MoE loop."""
-        return replace(cls.c32_served(), name="ergo-c32-law", prefill_moe_item_compute_ms=0.226)
+        """The configuration C32_LAW was measured on: the served one without the pipelined prefill MoE loop and without
+        what later code added to the steps."""
+        return replace(cls.c32_served(), name="ergo-c32-law", prefill_moe_item_compute_ms=0.226, prefill_added_ms=0.0,
+                       decode_added_ms=0.0, decode_ms_per_mtok=0.0)
+
+    @classmethod
+    def c32_compaction(cls) -> "ErgoCostConfig":
+        """The served table on a host whose memory is full of page cache while the KV tier's huge pages are allocated.
+
+        With THP_MEM_ALLOC_ENABLE=1 every host buffer of 2 MiB or more asks for huge pages. When no free memory is
+        left, the kernel compacts memory inside that page fault, and the replica waits for its slowest rank. Three
+        one-hour runs filled the host tier on a full host: the two without huge pages (j955, j1033) show no memory
+        stall (PSI 0 %) and no slow prefill; j1048, the one with them, shows 4-17 % PSI and, from the minute the stall
+        starts, +235 ms per prefill step (90 % interval 182-285) and +0.27 ms per page. Decode steps keep their law.
+        Huge pages and the slab allocator were always switched together, so which of the two it takes is not separated.
+        Both numbers are j1048's; none was fitted to the run they are used to explain."""
+        return replace(cls.c32_served(), name="ergo-c32-compaction", compaction=True)
 
     @classmethod
     def c32_j1048(cls) -> "ErgoCostConfig":
         """The served table with what was particular to run j1048, both from its window's first half: slab v2 paging
-        (0.93 ms per page) and +330 ms, not +40, per prefill step that follows a decode step. The latter has no known
-        mechanism: the same engine configuration shows +34 ms in j1046's short stages, and j1048's own excess decays
-        over its hour. Treat it as a property of that run, and as a risk for any other hour-long one."""
+        (0.93 ms per page) and +330 ms, not +40, per prefill step that follows a decode step. The latter is most
+        likely the host's memory compaction (c32_compaction): the same engine configuration shows +34 ms in j1046's
+        short stages. The table keeps the run's own fit; do not add `compaction` to it."""
         return replace(cls.c32_law(), name="ergo-c32-j1048", host_kv_fill_ms_per_page=0.93,
                        host_kv_spill_ms_per_page=0.93, prefill_interleave_ms=330.0)
 
@@ -559,7 +589,20 @@ class ErgoCostModel:
         if step.step_kind == "prefill" and step.extra.get("after_decode") and c.prefill_interleave_ms:
             device += c.prefill_interleave_ms
             breakdown["prefill_interleave"] = c.prefill_interleave_ms
-        return replace(cost, device_ms=device, breakdown=breakdown)
+        if step.step_kind == "prefill":
+            device += c.prefill_added_ms
+        else:
+            device += c.decode_added_ms
+            if c.decode_ms_per_mtok > 0:
+                law = C1_LAW if c.law == "c1" else C32_LAW
+                device += (c.decode_ms_per_mtok - law.decode_ms_per_mtok) * _decode_context(step) / 1e6
+        cost = replace(cost, device_ms=device, breakdown=breakdown)
+        if c.compaction and step.extra.get("host_tier_used"):
+            stall = c.compaction_ms_per_page * (step.host_kv_fills + step.host_kv_spills)
+            stall += c.compaction_prefill_ms if step.step_kind == "prefill" else 0.0
+            breakdown["compaction_stall"] = stall
+            cost = replace(cost, host_ms=cost.host_ms + stall)
+        return cost
 
 
 _LAW_TABLES = {"c32": ErgoCostConfig.c32_law, "c1": ErgoCostConfig.c1_dspark}

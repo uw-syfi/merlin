@@ -214,6 +214,7 @@ class ErgoSimRunner(ModelRunner):
         self._verify_counter = 0
         self.accept = accept  # None: every block of every request accepts `mean_accept_drafts` on average
         self._last_kind = ""
+        self._host_tier_used = False  # a page was spilled: the host tier has begun to grow
 
     def kv_capacity(self) -> dict[str, Any]:
         return dict(self.cap)
@@ -234,6 +235,8 @@ class ErgoSimRunner(ModelRunner):
     def step(self, batch: StepBatch) -> dict[int, Any]:
         summary = summarize_step_batch(batch, self.groups, after_decode=self._last_kind in ("decode", "verify"))
         self._last_kind = summary.step_kind
+        self._host_tier_used = self._host_tier_used or summary.host_kv_spills > 0
+        summary.extra["host_tier_used"] = self._host_tier_used
         cost = self.timing.record_step(summary)
         self.last_summary = summary
         self.last_cost = cost
@@ -286,16 +289,19 @@ def build_engine(prof: Any, cost_model: StepCostModel, *, mean_accept_drafts: fl
     from merlin.serving.ergo.service.scheduler import make_scheduler
 
     lay = LY.get(prof.layout)
-    cp = lay.attn_dp if lay.global_cp_over_dp else lay.attn_cp
+    # As served (engine/runner.build_rank_engine): with the KV split the pool has two stripes per DP group, and each rank
+    # keeps one scratch page per pool. Without the second stripe the split is ignored and short contexts get every page.
+    cp = lay.attn_dp * (2 if lay.kv_split else 1) if lay.global_cp_over_dp else 1
+    pages_g, pages_l = prof.global_pages - 1, prof.local_pages - 1
     split_from = (lay.kv_split_from // 128) if (lay.kv_split and lay.kv_split_from) else None
     split_rep = lay.kv_split_rep_pages if (lay.kv_split and lay.kv_split_rep_pages) else None
     runner = ErgoSimRunner(
-        groups=lay.attn_dp, global_pages=prof.global_pages, local_pages=prof.local_pages, max_seqs=prof.max_seqs,
+        groups=lay.attn_dp, global_pages=pages_g, local_pages=pages_l, max_seqs=prof.max_seqs,
         cost_model=cost_model, cp=cp, split_from=split_from, split_rep=split_rep, dspark_n=prof.dspark_n,
         mean_accept_drafts=mean_accept_drafts, accept=accept,
     )
     sched = (scheduler_factory or make_scheduler)(
-        prof, lay.attn_dp, prof.global_pages, prof.local_pages, max_seqs=prof.max_seqs, cp=cp, split_from=split_from,
+        prof, lay.attn_dp, pages_g, pages_l, max_seqs=prof.max_seqs, cp=cp, split_from=split_from,
         split_rep=split_rep, clock=lambda: runner.timing.clock.now_s,
     )
     return runner, sched

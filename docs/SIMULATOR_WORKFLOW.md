@@ -77,7 +77,21 @@ Closed loop, whole window, mean of 4 seeds (j1048 replayed with its own schedule
 | j1049 (C1) measured | 392 | 11.5 | 0.949 | 2.5 / 21 |
 | j1049 simulated | 392 | 11.6 | 0.945 | 2.4 / 20 |
 
-Known limits: C32 paging and prefill steps vary far more than the per-page and per-step means (j1048's first half was slower and its second half faster than simulated: P90 2.18 / 3.36 against 2.9 / 2.8); slab v3 paging has no 64-rank measurement; the sim issues about a quarter fewer page copies than j1048 did.
+(j1048's and j1049's rows were simulated before the KV pool fix below and were not repeated.)
+
+One-hour task baselines, simulated with the stall taken from another run (j1048) and the prefill step from the baseline's own warm-up; the C32 rows also charge 20 ms per ring sync of a long context. The simulator now splits the KV pool as the server does (two stripes per DP group: contexts below 262k tokens can use 19,768 of the 27,772 C32 pages, not all) and prices the host's memory compaction with j1048's numbers (`ErgoCostConfig.c32_compaction`):
+
+| Run | tok/s/chip | P90 tok/s/user | TTFT p50 / p90 (s) | requests | decode steps |
+|---|---|---|---|---|---|
+| C32 measured | 1,331 | 5.45 | 33 / 123 | 769 | 8,713 |
+| C32 simulated, with compaction (5 seeds) | 1,381 (1,364-1,415) | 6.3 | 27 / 129 | 766 | 9,840 |
+| C32 simulated, without (5 seeds) | 1,584 (1,538-1,622) | 7.3 | 17 / 100 | 892 | 11,714 |
+| C1 measured | 389 | 12.2 | | | |
+| C1 simulated (`prefill_added_ms=20,decode_added_ms=2`, 2 seeds) | 385 | 11.6 | 2.5 / 22 | 130 | |
+
+Still open at C32: the simulator runs 13 % more decode steps than the server did and copies 12 % fewer pages. No step trace of that run exists; set `ERGO_STEP_TRACE=<file>` on the next one. Use `--cost compaction=1` for a host whose free memory is used up by page cache while the host tier grows.
+
+Known limits: C32 paging and prefill steps vary far more than the per-page and per-step means (j1048's first half was slower and its second half faster than simulated: P90 2.18 / 3.36 against 2.9 / 2.8); the sim issues about a quarter fewer page copies than j1048 did.
 
 ```bash
 python3 -m merlin.sim align merlin/serving/ergo/sim/baselines/alignment.json --strict

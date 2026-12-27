@@ -178,10 +178,11 @@ def test_pregate_c1_subagents_exposes_j1049_plain_degradation():
 
 def test_pregate_served_cost_model_captures_slab_v2_vs_v3_recovery():
     """#104 / #106: under host-KV paging pressure the served table recovers monotonically from j1048's slab v2
-    (0.93 ms per page) -> slab v3 (0.22, the table's own rate) -> free paging."""
+    (0.93 ms per page) -> slab v3 (0.145, the table's own rate) -> free paging."""
     trace = build_synthetic_trace("agentx-c32-pressure", seed=11)
-    # Tight global pool (384 pages across 4 groups) forces real host-KV paging during replay.
-    ov = {"global_pages": 384, "dspark_batch_global_pages": 384, "host_pages": 4096}
+    # A tight global pool forces real host-KV paging during replay: the served KV split keeps 2,000 pages per rank for
+    # the far part of long contexts, which leaves 383 for everything else.
+    ov = {"global_pages": 2384, "dspark_batch_global_pages": 2384, "host_pages": 4096}
 
     def run(**cost):
         return run_replay_with_diagnostics("C32S16", trace, profile_overrides=ov, cost_overrides=cost or None)

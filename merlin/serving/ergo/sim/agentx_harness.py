@@ -130,9 +130,11 @@ class HarnessReplay:
         warm = primer or self.phase != PROFILE
         out = 1 if warm else tr.osl
         ids = self.prompt(tree, tr)
-        # The cache-bust marker is one per tree, but a flat chain gets its own: its first request missed the root's
-        # prefix in the runs (j1048: 0 cached of 704k, 645k and 195k), while subagents did share prefixes.
-        salt = ("conv", tree.tid, sid) if tree.plan.streams[sid].kind == "fa" else tree.tid
+        # The cache-bust marker is one per tree, but flat chains do not have the root's: their first request missed the
+        # root's prefix in the runs (j1048: 0 cached of 704k, 645k and 195k), while subagents did share prefixes. Flat
+        # chains of one tree share theirs: two chains sent the same 645k prompt at once, and the second one read
+        # 644,992 tokens of it from the cache (j1048 and the C32 baseline of the one-hour task).
+        salt = ("flat", tree.tid) if tree.plan.streams[sid].kind == "fa" else tree.tid
         fe = (self.fe_ms + self.fe_us * len(ids) * 1e-3) * 1e-3
         heapq.heappush(self.deliver, (now + fe, self.rid, (ids, out, salt)))
         self.meta[self.rid] = {"tree": tree.tid, "sid": sid, "k": k, "len": len(ids), "warm": warm, "primer": primer,

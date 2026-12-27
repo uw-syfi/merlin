@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 
 from merlin.serving.ergo.service import settings as S
 from merlin.serving.ergo.sim import ErgoCostConfig, ErgoCostModel, agentx
-from merlin.serving.ergo.sim.sim_runner import AcceptProcess, ForcedAccept
+from merlin.serving.ergo.sim.agentx_harness import HarnessReplay
+from merlin.serving.ergo.sim.sim_runner import AcceptProcess, ForcedAccept, build_engine
 from merlin.sim.schema import StepSummary
 
 
@@ -30,7 +32,7 @@ def test_profile_maps_to_the_served_table():
 
 
 def test_one_long_context_does_not_price_the_batch():
-    m = ErgoCostModel(ErgoCostConfig.c32_served())
+    m = ErgoCostModel(ErgoCostConfig.c32_law())
     mixed = m.price_step(_verify([600_000] + [80_000] * 23)).total_ms
     even = m.price_step(_verify([(600_000 + 23 * 80_000) // 24] * 24)).total_ms
     assert mixed == pytest.approx(even, rel=1e-3)  # only the sum counts
@@ -53,12 +55,34 @@ def test_c1_lone_verify_plain_and_shared_steps():
 
 def test_paging_and_the_j1048_only_term_are_separate():
     served, run = ErgoCostModel(ErgoCostConfig.c32_served()), ErgoCostModel(ErgoCostConfig.c32_j1048())
+    added = ErgoCostConfig.c32_served().prefill_added_ms  # (code newer than the law)
     pre = StepSummary("prefill", 4, 4, True, prefill_tokens=4096, prefill_chunk=1024, mean_context=100_000,
                       extra={"piece_context": 400_000, "after_decode": True})
-    assert served.price_step(pre).total_ms == pytest.approx(715.5 + 80.6 + 95.2 + 40.0 - 48.2, abs=0.5)
-    assert run.price_step(pre).total_ms - served.price_step(pre).total_ms == pytest.approx(290.0 + 48.2, abs=0.1)  # (no pipelined loop then)
+    assert served.price_step(pre).total_ms == pytest.approx(715.5 + 80.6 + 95.2 + 40.0 - 48.2 + added, abs=0.5)
+    # (no pipelined loop then)
+    assert run.price_step(pre).total_ms - served.price_step(pre).total_ms == pytest.approx(290.0 + 48.2 - added, abs=0.1)
     paged = replace(pre, host_kv_fills=100, host_kv_spills=100)
-    assert served.price_step(paged).total_ms - served.price_step(pre).total_ms == pytest.approx(44.0)
+    assert served.price_step(paged).total_ms - served.price_step(pre).total_ms == pytest.approx(200 * 0.145)
+
+
+def test_compaction_stalls_prefill_steps_and_paging_once_the_host_tier_grows():
+    calm, full = ErgoCostModel(ErgoCostConfig.c32_served()), ErgoCostModel(ErgoCostConfig.c32_compaction())
+    pre = StepSummary("prefill", 4, 4, True, prefill_tokens=4096, prefill_chunk=1024, mean_context=100_000,
+                      host_kv_fills=60, host_kv_spills=40, extra={"piece_context": 400_000})
+    late = replace(pre, extra={**pre.extra, "host_tier_used": True})
+    assert full.price_step(pre).total_ms == calm.price_step(pre).total_ms == calm.price_step(late).total_ms
+    cost = full.price_step(late)
+    assert cost.breakdown["compaction_stall"] == pytest.approx(235.0 + 100 * 0.27)
+    assert cost.total_ms - calm.price_step(late).total_ms == pytest.approx(262.0)
+    dec = _verify([80_000] * 24, host_tier_used=True)
+    assert full.price_step(dec).total_ms == calm.price_step(dec).total_ms
+
+
+def test_the_kv_pool_is_split_as_served():
+    """The served config's `max_span_pages` (pages one context can take, in the short-context and the split part)."""
+    for name, span in (("C32", 18_048), ("C1", 7_372)):
+        _, sched = build_engine(S.get(name), ErgoCostModel(ErgoCostConfig.from_profile(name)))
+        assert sched.max_span_pages() == span
 
 
 def test_accept_process_is_reproducible_and_differs_between_requests():
@@ -135,9 +159,22 @@ def test_closed_loop_window(profile: str, lanes: int):
 def test_page_count_is_an_input():
     kw = dict(lanes=6, window_s=120.0, grace_s=30.0, warmup_per_lane=4)
     base = agentx.run_agentx("C32", _corpus(), **kw)
-    small = agentx.run_agentx("C32", _corpus(), global_pages=160, **kw)
-    assert base["global_pages"] == S.get("C32").global_pages and small["global_pages"] == 160
+    small = agentx.run_agentx("C32", _corpus(), global_pages=2_080, **kw)  # 79 of them for short contexts
+    assert base["global_pages"] == S.get("C32").global_pages and small["global_pages"] == 2_080
     assert small["steps"]["pages"] > base["steps"]["pages"]
+
+
+def test_flat_chains_of_one_tree_share_a_cache_salt_but_not_the_roots():
+    """Two worker chains of a trace sent the same prompt, and the second one read it from the cache in the runs."""
+    h = SimpleNamespace(phase="warmup", rid=0, fe_ms=0.0, fe_us=0.0, deliver=[], meta={}, prompt=lambda tree, tr: [1])
+
+    def salt(tid: int, kind: str):
+        streams = [SimpleNamespace(kind=kind, turns=[SimpleNamespace(osl=1)])]
+        HarnessReplay.submit(h, SimpleNamespace(tid=tid, plan=SimpleNamespace(streams=streams)), 0, 0, 0.0, primer=True)
+        return h.deliver.pop()[2][2]
+
+    assert salt(1, "fa") == salt(1, "fa") != salt(2, "fa")
+    assert salt(1, "main") == salt(1, "sa") != salt(1, "fa")
 
 
 def test_a_request_above_the_kv_span_is_refused_and_its_stream_goes_on():
