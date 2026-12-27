@@ -42,6 +42,8 @@ All 64 LNC2 cores form a single replica:
 | Scheduler & Spec | `sp_prefill`, `sp_oldest`, `sp_resume_min=2048`, `admit_hit_first`, `admit_dedup`, `admit_skip_s=600`, `decode_target_ms=600`, `prefill_seqs_per_group=1`, `dspark_n=6`, `dspark_batch=1`, `dspark_adaptive=True` | Same as `C32` with `dspark_adaptive=False` (fixed `n=6`) | `sp_prefill`, `dspark_n=3`, `ERGO_PIPELINE=1`, `ERGO_DSPARK_AHEAD=1`, `ERGO_GATE_PRE=1` |
 | Key Env Flags | `ERGO_KV_SLAB=1`, `THP_MEM_ALLOC_ENABLE=1`, `ERGO_DSPARK_ADAPTIVE=1`, `ERGO_CP_SHARED_S=7`, `ERGO_CP_FLAT_BANKS=2`, `ERGO_CP_FLAT_PAGES=64`, `ERGO_MOE_DECODE_1PASS=1`, `ERGO_MOE_DECODE_MAX_ROWS=32` | `ERGO_CP_SHARED_S=4`, `ERGO_CP_FLAT_PAGES=64`, `ERGO_MOE_DECODE_1PASS=1`, `ERGO_MOE_DECODE_MAX_ROWS=32` | `ERGO_DECODE_ROWS=1,8,64,256,1024`, `ERGO_DECODE_ATTN_ROWS=8,64,256,1024`, `ERGO_DSPARK_WINDOW=32768`, `ERGO_DSPARK_AHEAD=1` |
 
+`C32S4` is `C32` with 4 requests per group instead of 16 (`max_seqs=4`, `dspark_track_per_group=4`, `8812` global and `256` local pages) and another admission order: fewest uncached prompt tokens first (`admit_least_work`), and a request that has waited 15 minutes before every younger one (`admit_age_s=900`, `admit_age_hits=False`). It runs the same graphs. It is not the default: its gain is simulated, not measured, and more requests wait for a slot.
+
 `C32F8` preserves the legacy FP8-expert `v1cpsg8-c32` (`3600` global pages, `dspark_n=3`, `local_attn=torch`) profile, and `TRN2_1CHIP` (`1chip-cp2-fp8`) exercises CP2/DP2/EP4 + FP8 KV + batched DSPARK on a single Trainium2 chip (`ERGO_WEIGHTS=synth:4:0`).
 
 ## 5. Active Configuration Surface
