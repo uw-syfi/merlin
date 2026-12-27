@@ -119,6 +119,7 @@ jobs:
             merlin/serving/ergo/dspark/tests/test_dspark_sched.py \
             merlin/serving/ergo/dspark/tests/test_dspark_pipeline.py \
             merlin/serving/ergo/neuron/tests/test_kv_slab_cpu.py \
+            merlin/serving/ergo/neuron/tests/test_kv_slab_runs.py \
             merlin/serving/ergo/neuron/tests/test_moe_route.py \
             merlin/serving/ergo/neuron/tests/test_attn_ref.py \
             merlin/serving/ergo/reference/tests/
