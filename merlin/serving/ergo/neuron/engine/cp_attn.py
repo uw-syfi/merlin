@@ -255,14 +255,15 @@ BEGIN_FAST2 = True  # a85b7f4: decode_index / flat_index whole-array host ops (b
 
 def decode_index(per_group: list[list], B: int, smap, g: int, u: int, gp: int, device: bool,
                  fixed_pages: int = 0, spec: bool = False, shape_seqs: list | None = None,
-                 force_spl: bool | None = None) -> dict:
+                 force_spl: bool | None = None, shared: bool | None = None) -> dict:
     """per_group[g'] = decode SeqRows of DP group g' (<= B each); rows (g', b) -> gathered row g' * B + b. For rank
     (g, u): wslot [cp*B] (the new token's slot if this rank holds its page, else scratch) and the attention parts
     "rep" (replicated pages: this rank's heads) and "spl" (split pages: both pair members' heads; only when some row
     has split pages: a short-context step runs no pair collectives), each a _decode_part dict. Every shape and kernel
     choice is a function of the step's rows only (the same on every rank: _part_shape). dspark ahead verify (k-variants
     of one step, stacked): shape_seqs = the largest variant's rows (one shape for all), force_spl = the split part's
-    gate over all variants."""
+    gate over all variants. shared: None = the SHARED_S read when the step has a verify block; False = never; True =
+    also without one (C1's wide steps: one graph whatever the rows are)."""
     Bt = len(per_group) * B
     scratch = (gp - 1) * PAGE
     wslot = torch.full((Bt,), scratch, dtype=torch.long)
@@ -316,8 +317,8 @@ def decode_index(per_group: list[list], B: int, smap, g: int, u: int, gp: int, d
     out = dict(wslot=wslot)
     shp = seqs_all if shape_seqs is None else shape_seqs
     # (not for the stacked ahead-verify variants, shape_seqs given: the shared / plain choice would differ per variant)
-    runs = _runs(per_group, B, SHARED_S) if SHARED_S > 1 and shape_seqs is None else None
-    if runs is not None and all(len(x) == 1 for x in runs):
+    runs = _runs(per_group, B, SHARED_S) if SHARED_S > 1 and shape_seqs is None and shared is not False else None
+    if runs is not None and not shared and all(len(x) == 1 for x in runs):
         runs = None  # no verify block this step: the plain graphs
 
     def part(locs, lens, shape):

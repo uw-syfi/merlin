@@ -294,14 +294,14 @@ def cp_verify_sig(prof, ops, per_group: list) -> str | None:
     import torch
 
     from . import cp_attn as CA
-    from .neuron_ops import DECODE_ROWS, attn_rows, bucket
+    from .neuron_ops import DECODE_ROWS, attn_bucket, bucket
     sm = getattr(ops, "smap", None)
     if sm is None or int(getattr(ops, "cp", 1) or 1) <= 1:
         return None
     nd = max((len(x) for x in per_group), default=0)
     if nd == 0:
         return None
-    Bb = bucket(nd, attn_rows())
+    Bb = attn_bucket(nd)
     fixed = int((getattr(ops, "options", None) or {}).get("cp_fixed_pages", 0) or 0)
     gpg = int(getattr(prof, "global_pages", 0) or 0) or int(getattr(sm, "P", 0) or 0) + 1
     with contextlib.redirect_stdout(io.StringIO()):
@@ -832,6 +832,8 @@ def run_warmup(engine, cases: list[dict], rank: int = 0, world: int = 1, groups:
         log(f"warmup B {c['label']}: first {dt:.2f} s, then {warm * 1e3:.1f} ms")
         if progress:
             progress(j + 1, len(cases), c["label"])
+    if hasattr(getattr(ops, "dspark", None), "warm_rings"):  # C1's ring broadcast (dspark/switch.py)
+        ops.dspark.warm_rings()
     if hasattr(ops, "warm_kvops"):  # the host tier's staging slabs and programs stay: before the headroom probe, so that
         ops.warm_kvops()  # its margin sits on top of them
     if hasattr(ops, "warm_lsync"):  # the ring-sync KV op's region (SP prefill of prefix hits, dspark streaks)

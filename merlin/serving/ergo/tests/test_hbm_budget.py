@@ -12,7 +12,7 @@ def _kv(name):
     """(KV dtype, global pages, local pages, tracks, drafter window) of a profile as served."""
     p = S.get(name)
     env = dict(i.split("=", 1) for i in filter(None, p.env.split(";")))
-    batched = p.dspark_batch > 0
+    batched = p.dspark_batch == 1  # (2: C1, one ring per rank)
     return ("fp8" if batched else "bf16", p.global_pages, p.local_pages, p.dspark_track_per_group if batched else 1,
             int(env.get("ERGO_DSPARK_WINDOW", "32768")))
 

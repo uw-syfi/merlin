@@ -51,7 +51,10 @@ FP32_SCRATCH_GIB = 0.0625
 DRAFT_MLP_SHARDS = 64  # all ranks, as in the measured C32 hour
 C32_DRAFT_MLP_GIB = (draft_mlp_bytes(DRAFT_MLP_SHARDS) - draft_mlp_bytes(64)) / GIB
 C32_PEAK = (23.426 + C32_PROGRAMS_GIB + C32_DRAFT_MLP_GIB + FP32_SCRATCH_GIB, ("fp8", 9655, 256, 10, 4096))
-C1_PEAK = (23.382 + FP32_SCRATCH_GIB, ("bf16", 1870, 64, 1, 32768))
+# C1: measured without the steps for several live requests (dspark_batch=2) and with the draft MLP cut over attn_tp.
+C1_WIDE_GIB = 0.17  # those steps' 32-row graphs: an estimate, not measured yet
+C1_DRAFT_MLP_GIB = (draft_mlp_bytes(DRAFT_MLP_SHARDS) - draft_mlp_bytes(16)) / GIB
+C1_PEAK = (23.382 + FP32_SCRATCH_GIB + C1_WIDE_GIB + C1_DRAFT_MLP_GIB, ("bf16", 1870, 64, 1, 32768))
 
 
 def rest_gib(peak) -> float:

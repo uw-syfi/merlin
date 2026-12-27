@@ -43,6 +43,14 @@ def attn_rows():
     return DECODE_ATTN_ROWS or DECODE_ROWS
 
 
+def attn_bucket(n: int, mixed: bool = False) -> int:
+    """Rows of a decode launch's attention: the ERGO_DECODE_ATTN_ROWS bucket of the largest group's n rows. In a
+    decode-only step with several rows per group it is never below the step's row bucket: the launch is the shape the
+    block regions are verified at (C1: 1 row attends 8, 2+ rows attend 32). mixed: one-row pieces of a prefill step."""
+    b = bucket(n, attn_rows())
+    return b if mixed or n <= 1 else max(b, bucket(n, DECODE_ROWS))
+
+
 # decode-only steps' row buckets per DP group (plan_rows); 2-8 rows pad to 8 =
 #   C32's max_decode_rows, so the runtime buckets are the warm-up's (lead: nothing compiles on demand mid-benchmark)
 SP_TQ = 1024  # SP prefill launches pad each piece to at least this many rows (tails: one graph per C bucket, warmed)
@@ -180,12 +188,12 @@ def _rope(x, cos, sin):  # x [..., T, h, D] interleaved pairs; cos/sin [..., T, 
 # ------------------------------------------------------------------------------------------------ region bodies
 def attn_body(x, rows, out_rows, cos, sin, qpos, slots_w, slots_r, kpos, w_norm, wqkv, q_norm, k_norm, wo_T, Kp, Vp,
               a_out, *, B: int, Tq: int, tq: int, kvh: int, D: int, eps: float, local: bool, scale: float, ar,
-              ag=None, local_impl: str = "torch", fprep=None):
+              ag=None, local_impl: str = "torch", fprep=None, qkv_t: bool | None = None):
     """x [R, H] f32; rows / out_rows / slots_w [B*Tq]; cos/sin [B*Tq, D]; qpos [B, Tq]; slots_r / kpos [B, S];
     Kp/Vp [slots, kvh, D] bf16 (mutated); a_out [R+1, H] f32 (mutated).
     Sequence-parallel prefill (one request's chunk split over the DP groups): slots_w is [dp*B*Tq], the write slots in
     this group's pool of every group's rows: K / V are all-gathered over attn_dp first, so every group's ring holds
-    the whole chunk."""
+    the whole chunk. qkv_t: wqkv is stored [H, (tq + 2) D] (None: as local_impl stores it, i.e. transposed for fused)."""
     fused = local and str(local_impl).startswith("fused")
     if fused and Tq == 1 and local_impl in ("fused", "fusedn"):
         from merlin.serving.ergo.neuron.ops.attn_local import fused_local_decode
@@ -202,7 +210,7 @@ def attn_body(x, rows, out_rows, cos, sin, qpos, slots_w, slots_r, kpos, w_norm,
         a_out.index_copy_(0, out_rows, ar(part, "attn_tp"))
         return a_out
     h = _rms(x.index_select(0, rows), w_norm, eps).to(MM)
-    qkv = (h @ (wqkv if fused else wqkv.T)).float()
+    qkv = (h @ (wqkv if (fused if qkv_t is None else qkv_t) else wqkv.T)).float()
     q = qkv[:, :tq * D].view(-1, tq, D)
     k = qkv[:, tq * D:(tq + kvh) * D].view(-1, kvh, D)
     v = qkv[:, (tq + kvh) * D:].view(-1, kvh, D)
@@ -336,7 +344,7 @@ def ring_sync(ops, op, body=None):
 def block_body(x, a_out, ws, pools, idx, rmask, e0, emb_args=None, head_args=None, *, specs, lns, tq, kvh, D, eps,
                scale, top_k, scaling, ar, gath, red, ag=None, cp=1, cp_impl="torch", a2a=None, moe_fn=None,
                moe_kw=(), local_impl="torch", rmask_all=None, feed_world=0, caps=None, spec_local=False,
-               kprev=None, kstk=(), kahead=0, spec_feed=0):
+               kprev=None, kstk=(), kahead=0, spec_feed=0, qkv_t=None):
     """Several layers in ONE region: for each layer, every attention launch of the step (`lns` of (B, Tq)) then its
     FFN / MoE. Identical blocks reuse one compiled graph. Supports DSPARK target-layer captures (`caps`), gathered
     verify-block local KV writes (`spec_local`), and pipelined ahead-verify (`kprev`, `kstk`, `kahead`, `spec_feed`)."""
@@ -383,7 +391,8 @@ def block_body(x, a_out, ws, pools, idx, rmask, e0, emb_args=None, head_args=Non
             a_out = attn_body(x, rows, orows, cos, sin, qpos, sw, sr, kp, Ld["n"]["attention_norm"], Ld["wqkv"],
                               Ld["n"]["q_norm"], Ld["n"]["k_norm"], Ld["wo_T"], Kp, Vp, a_out, B=B, Tq=Tq, tq=tq,
                               kvh=kvh, D=D, eps=eps, local=kind == "local", scale=scale, ar=ar, ag=ag,
-                              local_impl=local_impl, fprep=fprep.get(k_) if kind == "local" else None)
+                              local_impl=local_impl, fprep=fprep.get(k_) if kind == "local" else None,
+                              qkv_t=qkv_t if kind == "local" else None)
         a = a_out[:R]
         if moe and moe_fn is not None:
             x = moe_fn(x, a, Ld, rmask, e0, eps=eps, top_k=top_k, scaling=scaling, ar=ar, gath=gath, red=red,
@@ -1370,10 +1379,11 @@ class NeuronOps:
         if n == 1:
             md = md + (self.options.get("local_attn", "torch"),)
             R = bucket(rows, DECODE_ROWS)  # as plan_rows
-            att = ("dec", bucket(B, attn_rows()), cdec if self.cp > 1 else kbucket(ctx), loc)
+            Ba = attn_bucket(B, mixed=bool(c.get("rows")))
+            att = ("dec", Ba, cdec if self.cp > 1 else kbucket(ctx), loc)
             nb = NeuronOps.decode_block(self, R)
             if self.cp > 1:
-                Bt = self.cp * bucket(B, attn_rows())
+                Bt = self.cp * Ba
                 att = att + (1 if (c.get("ng") or self.cp) * B == 1 else Bt,)
                 if sm is not None and sm.sp > 1 and 0 < sm.j0 < (1 << 59) and (ctx - 1) // PAGE >= sm.j0:
                     att = att + ("spl",)
@@ -1667,6 +1677,7 @@ class NeuronOps:
         span = {(sq.rid, sq.start): sp for sq, sp in zip(seqs, spans)}  # (batched dspark: a rid's verify pieces
         #                                                                    are several rows of one group)
         launches = []
+        self._wide = self._is_wide(allq)
         for k in range(max(len(v) for v in gpre.values())):
             kth = [gpre[g][k] for g in groups if k < len(gpre[g])]
             Tq = self._prefill_tq(kth, R)
@@ -1692,13 +1703,15 @@ class NeuronOps:
             mark("plan")
             # decode launches use the decode row buckets (1, 8, ..): C1's single row per group runs QKV / local
             # attention / the CP gathers / o-proj on 1 row, not 8 (as the MoE / rows bucket R; lead, 2026-12-04)
-            launches.append(build(mine, bucket(ndec, attn_rows()), 1, Sks))
-            if self.options.get("local_attn") == "nkiv":
+            Bd = attn_bucket(ndec, mixed=any(gpre.values()))
+            launches.append(build(mine, Bd, 1, Sks))
+            if self._step_local_attn() == "nkiv":
                 self._verify_index(launches[-1], mine)
             mark("build")
             if self.cp > 1:
-                launches[-1]["idx"]["cp"] = self._cp_index("dec", [gdec.get(g, []) for g in range(self.dp)],
-                                                           bucket(ndec, attn_rows()), spec=bool(step.batch.spec))
+                launches[-1]["idx"]["cp"] = self._cp_index("dec", [gdec.get(g, []) for g in range(self.dp)], Bd,
+                                                           spec=bool(step.batch.spec) or self._wide,
+                                                           **self._shared_kw())
         elif ndec:  # an ahead verify step (INTERFACES "Pipelined DSPARK verify"): its pieces sit at base + k, k = the
             #         previous step's accept count, known on device only -> every position-dependent index for
             #         k = 0 .. K - 1, stacked on a leading axis; block_body selects variant k (`_ksel`)
@@ -1706,7 +1719,7 @@ class NeuronOps:
             gk = [{g: [replace(sq, start=sq.start + k) if sq.rid == rid_a else sq for sq in v] for g, v in gdec.items()}
                   for k in range(K)]
             Sks = {kind: max(sk(gk[K - 1][g], kind) for g in groups) for kind in ("global", "local")}  # (the largest)
-            Bd = bucket(ndec, attn_rows())
+            Bd = attn_bucket(ndec)
             shape_from = [s_ for g in range(self.dp) for s_ in gk[K - 1].get(g, [])]
             force_spl = self.cp > 1 and self.smap.sp > 1 and any((s_.end - 1) // PAGE >= self.smap.j0
                                                                   for s_ in shape_from)
@@ -1728,7 +1741,10 @@ class NeuronOps:
             self._spec_on = self._spec_verify = False
         if step.batch.spec and ahead is None:  # dspark (docs/perf/dspark.md): verify-block local slots, captures
             self._spec_begin(step, launches, gdec, scratch_l)
-        if self.options.get("local_attn") == "nkiv":
+        if self._wide:  # one graph set for every wide step: captures also when no row of it is tracked
+            self._spec_on = True
+            self.__dict__.setdefault("caps", {})
+        if self._step_local_attn() == "nkiv":
             self._nkiv_log(launches)
         self.launches = launches  # host index tensors (engine2: shipped once per step, see _dev_launches / block)
         self.__dict__["_pre_step"] = any(ln["Tq"] > 1 for ln in launches)  # (_timed: prefill steps keep old throttle)
@@ -1766,6 +1782,33 @@ class NeuronOps:
         # sampled rows of every DP group, in batch order (the head's gathered row blocks)
         self.samp = {g: [sq for sq in allq if sq.group == g and sq.sample] for g in groups}
         self.ngroups = groups
+
+    def _is_wide(self, seqs) -> bool:
+        """C1 (dspark.switch.SwitchDrafter): a decode-only step with several rows in some DP group (two or more live
+        requests: batched verify blocks). It runs the 32-row launch of block_rows with local_attn=nkiv and the shared
+        KV read; every other step keeps the lone-request path. The same on every rank (from the step's rows only)."""
+        if not getattr(getattr(self, "dspark", None), "switches", False) or any(sq.n > 1 for sq in seqs):
+            return False
+        per = {}
+        for sq in seqs:
+            per[sq.group] = per.get(sq.group, 0) + 1
+        return max(per.values(), default=0) > 1
+
+    def _step_local_attn(self) -> str:
+        """The step's local attention: the option, but nkiv for a wide step under fused (whose in-kernel K / V write is
+        not visible to later rows of the same launch, FUSED_BATCHED_MSG)."""
+        li = str(self.options.get("local_attn", "torch"))
+        return "nkiv" if self.__dict__.get("_wide") and li.startswith("fused") else li
+
+    def _qkv_kw(self) -> dict:
+        """{"qkv_t": True} when the step's kernel does not imply how the local layers' wqkv is stored (nkiv on C1's
+        fused, transposed storage); {} otherwise, so the lone path's graphs stay as they are."""
+        li = str(self.options.get("local_attn", "torch"))
+        return {"qkv_t": True} if li.startswith("fused") and self._step_local_attn() != li else {}
+
+    def _shared_kw(self) -> dict:
+        """cp_attn.SHARED_S per step under a SwitchDrafter: on for wide steps, off for the lone path."""
+        return {"shared": self._wide} if getattr(getattr(self, "dspark", None), "switches", False) else {}
 
     def _verify_index(self, ln, mine) -> None:
         """local_attn=nkiv: the decode launch's shared-window index tensors (ops/attn_local.verify_prep: verify blocks
@@ -2002,11 +2045,11 @@ class NeuronOps:
                         Ld["n"]["k_norm"], Ld["wo_T"], Kp, Vp, a_out_, B=ln["B"], Tq=ln["Tq"], tq=self.tq,
                         kvh=self.kvh, D=c.head_dim, eps=c.rms_norm_eps, local=local, scale=c.attn_scale,
                         ar=ar_, ag=self.coll.ag, local_impl=self._local_impl(ln),
-                        **({"fprep": lsw} if lsw is not None else {}))
+                        **({"fprep": lsw} if lsw is not None else {}), **(self._qkv_kw() if local else {}))
 
     def _local_impl(self, ln) -> str:
         """The local attention impl of a launch: a dspark verify block's decode launch uses fused_v."""
-        li = self.options.get("local_attn", "torch")
+        li = self._step_local_attn()
         if self._spec_verify and ln["Tq"] == 1 and str(li).startswith("fused"):
             return "fused_v"
         return li
@@ -2092,7 +2135,7 @@ class NeuronOps:
                            scale=c.attn_scale, top_k=c.num_experts_per_tok, scaling=c.moe_routed_scaling_factor,
                            ar=self.coll.ar, gath=self.coll.gath, red=self.coll.red, ag=self.coll.ag,
                            cp=self.cp, cp_impl=self.cp_impl, a2a=self.coll.a2a,
-                           local_impl=self.options.get("local_attn", "torch"), rmask_all=rmask_all,
+                           local_impl=self._step_local_attn(), rmask_all=rmask_all, **self._qkv_kw(),
                            **ckw, **mkw)
         if ckw.get("caps"):
             for k_, i in enumerate(i for i in layers if i in self.dspark.cap_layers):

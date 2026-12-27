@@ -142,6 +142,17 @@ AG_ALIGN = 128  # pad world all-gather payload to 128 fp32 (512 B) alignment
 PAD_ZERO = True
 
 
+def ring_write(t, x) -> None:
+    """The only form of eager write to a ring tensor (RK / RV / RP): the whole tensor, by copy_. On Neuron copy_ goes to
+    the backend's own _copy_from, which writes into the existing buffer. fill_, zero_, index_copy_ and a scalar slice
+    assignment have no kernel there: they run on the CPU and come back through _copy_from_and_resize, which calls
+    TensorImpl::ReserveSpace, and that raises "Can't call ReserveSpace on shared storage" as soon as anything else (a
+    view, a region's aliased output) refers to the storage.
+    It does NOT wait for queued regions that use t: call it through Drafter._write."""
+    assert t.shape == x.shape and t.dtype == x.dtype, (t.shape, x.shape, t.dtype, x.dtype)
+    t.copy_(x.to(t.device))
+
+
 def _pad_zero(kv, newpos):
     """kv [dp * CH, L, 2, kvh, D]: zero rows whose newpos is EMPTY when PAD_ZERO is enabled (FP8 ring path only)."""
     if not PAD_ZERO:
@@ -246,10 +257,11 @@ def ctx_part(caps, ip, fp, fc_s, hn_w, kp, vp, kn, RK, RV, RP, prev=None, *, CH:
 
 def prop_layers(ip, fp, pair, Lw, emb, vlo, w1, RK, RV, RP, prev=None, *, CH: int, dp: int, S: int, N: int,
                 mode: int, world: int, mask_id: int, eps: float, window: int, tq: int, kvh: int, D: int, mm, ar,
-                V: int = 1, rimpl: str = "torch"):
+                V: int = 1, rimpl: str = "torch", mlp_axis: str = "attn_tp"):
     """Part 2: the accept on device (tokens g from the head pair, first shard among equal maxima; k = leading drafts
     equal to g) and the block [g[k], <mask> x N-1] through the draft layers -> (x [N, H] fp32, kg [1 + S] int64,
-    e [1, r] fp32: the anchor's markov_w1 row for the head, in the embedding's all-reduce when w1 is vocab-sharded)."""
+    e [1, r] fp32: the anchor's markov_w1 row for the head, in the embedding's all-reduce when w1 is vocab-sharded).
+    mlp_axis: the ranks the draft MLP is cut over ("world": every DP group holds the same rows, so no gather)."""
     _, _, _, prow, dr_in, qall, _, _, qcos_all, qsin_all = _unpack(ip, fp, CH=CH, dp=dp, S=S, N=N, D=D, V=V,
                                                                    prev=prev)
     pr = pair.view(world, -1, 2).index_select(1, prow)                          # [world, S, 2]
@@ -307,7 +319,7 @@ def prop_layers(ip, fp, pair, Lw, emb, vlo, w1, RK, RV, RP, prev=None, *, CH: in
         x = x + ar((oo.reshape(N, tq * D).to(mm) @ W["oT"]).float(), "attn_tp")
         h2 = _rms(x, W["post"], eps).to(mm)
         a = F.silu((h2 @ W["gate"].T).float()) * (h2 @ W["up"].T).float()
-        x = x + ar((a.to(mm) @ W["dT"]).float(), "attn_tp")
+        x = x + ar((a.to(mm) @ W["dT"]).float(), mlp_axis)
     return x, torch.cat([k, g]), e
 
 
@@ -358,7 +370,7 @@ def prop_head(x, kg, e, norm_w, out_w, w1, w2s, vlo, *, N: int, world: int, eps:
 
 def spec_body(caps, ip, fp, pair, fc_s, hn_w, kp, vp, kn, Lw, norm_w, emb, vlo, out_w, w1, w2s, RK, RV, RP, prev=None,
               *, CH: int, dp: int, S: int, N: int, mode: int, world: int, mask_id: int, eps: float, window: int,
-              tq: int, kvh: int, D: int, mm, ar, ag, V: int = 1, rimpl: str = "torch"):
+              tq: int, kvh: int, D: int, mm, ar, ag, V: int = 1, rimpl: str = "torch", mlp_axis: str = "attn_tp"):
     """ONE drafter region per step (dspark v2; launched right after the target's last block, on its device head
     pair, so the host never waits in between): ctx_part, then for mode >= 1 prop_layers + prop_head.
     ip (int64) = [rows CH | slots dp*CH | newpos dp*CH | prow S | drafts S-1 (>= 1) | qpos S*N];
@@ -372,7 +384,7 @@ def spec_body(caps, ip, fp, pair, fc_s, hn_w, kp, vp, kn, Lw, norm_w, emb, vlo, 
         return torch.zeros(N + 1 + S, dtype=torch.long, device=ip.device)
     x, kg, e = prop_layers(ip, fp, pair, Lw, emb, vlo, w1, RK, RV, RP, prev, CH=CH, dp=dp, S=S, N=N, mode=mode,
                            world=world, mask_id=mask_id, eps=eps, window=window, tq=tq, kvh=kvh, D=D, mm=mm, ar=ar,
-                           V=V, rimpl=rimpl)
+                           V=V, rimpl=rimpl, mlp_axis=mlp_axis)
     return prop_head(x, kg, e, norm_w, out_w, w1, w2s, vlo, N=N, world=world, eps=eps, mm=mm, ag=ag,
                      w1rep=w1.shape[0] != emb.shape[0])
 
@@ -404,11 +416,9 @@ class Drafter:
         self.tq, self.kvh = self.Hq // tp, max(self.Hkv // tp, 1)
         k0 = (a * self.Hkv // tp) if tp > self.Hkv else a * self.kvh
         D, H = self.D, self.H
-        I = c["intermediate_size"]
         Hs = H // tp
-        mi, mc = mlp_shard or (a, tp)
-        assert I % mc == 0, (I, mc)
-        Is = I // mc
+        mlp = mlp_shard or (a, tp)
+        self.mlp_axis = "world" if mlp_shard else "attn_tp"
         mm = NO.MM
         self.mm = mm
         dev = ops.dev
@@ -426,9 +436,7 @@ class Drafter:
                  "oT": to(g(p + "self_attn.o_proj.weight", None, None, a * self.tq * D, (a + 1) * self.tq * D).T
                           .contiguous()),
                  "qn": tof(g(p + "self_attn.q_norm.weight")), "kn": tof(g(p + "self_attn.k_norm.weight")),
-                 "gate": to(g(p + "mlp.gate_proj.weight", mi * Is, (mi + 1) * Is)),
-                 "up": to(g(p + "mlp.up_proj.weight", mi * Is, (mi + 1) * Is)),
-                 "dT": to(g(p + "mlp.down_proj.weight", None, None, mi * Is, (mi + 1) * Is).T.contiguous())}
+                 **self.mlp_weights(j, *mlp)}
             self.Lw.append(W)
             kp.append(W["k"])
             vp.append(W["v"])
@@ -456,6 +464,16 @@ class Drafter:
         self._t: dict = {}
         self.stats = dict(steps=0, verify=0, accepted=0, proposed=0, accept_mismatch=0)  # (638d586: explicit 0)
         self._compile()
+
+    def mlp_weights(self, j: int, i: int, n: int) -> dict:
+        """Draft layer j's MLP, cut i of n."""
+        I, p = self.src.cfg["intermediate_size"], f"layers.{j}.mlp."
+        assert I % n == 0, (I, n)
+        a, b = i * I // n, (i + 1) * I // n
+        to = lambda t: t.to(device=self.ops.dev, dtype=self.mm)  # noqa: E731
+        g = self.src.get
+        return {"gate": to(g(p + "gate_proj.weight", a, b)), "up": to(g(p + "up_proj.weight", a, b)),
+                "dT": to(g(p + "down_proj.weight", None, None, a, b).T.contiguous())}
 
     def _alloc_ring(self, ring=None):
         """K / V ring of RT slots incl. the scratch (the last): a multiple of 128 at the real window; RING >= window +
@@ -540,8 +558,27 @@ class Drafter:
     def _dev(self, t):
         return t.to(self.ops.dev)
 
+    def _launch(self, name, fn, *a, **k):
+        """ops._timed for a region that reads or writes a ring; its output is what _wait_rings waits on."""
+        out = self.ops._timed(name, fn, *a, **k)
+        self.ops.ring_out = out[0] if isinstance(out, (tuple, list)) else out
+        return out
+
+    def _wait_rings(self) -> None:
+        """Wait until every launched region that uses a ring has run (a core runs its queue in order, so the last one's
+        output covers the earlier ones)."""
+        o = getattr(self.ops, "ring_out", None)
+        if o is not None:
+            o.reshape(-1)[:1].cpu()
+
+    def _write(self, t, x) -> None:
+        """An eager write to a ring tensor, after the queued regions that use it. The runtime does not order the two:
+        a launch marks only its OUTPUT tensors as pending, and copy_ waits only for its source."""
+        self._wait_rings()
+        ring_write(t, x)
+
     def reset(self):
-        self.RP.copy_(torch.full(self.RP.shape, EMPTY, dtype=torch.long).to(self.RP.device))
+        self._write(self.RP, torch.full(self.RP.shape, EMPTY, dtype=torch.long))
         self.ring_rid = None
         self.__dict__.pop("_prev_drafts", None)  # (pipelined verify: the last read-back step's drafts / k)
         self.__dict__.pop("_prev_k", None)
@@ -651,27 +688,29 @@ class Drafter:
             ipd, fpd = self._dev(ip), self._dev(fp)
             kw = dict(dp=ops.layout.attn_dp, N=self.n, eps=self.eps, kvh=self.kvh, D=self.D, mm=self.mm)
             rk = dict(rimpl=self.ring_impl) if self.ring_impl != "torch" else {}
+            if self.mlp_axis != "attn_tp":
+                rk["mlp_axis"] = self.mlp_axis
             if self.split:  # bench / attribution: the three parts as their own regions (synced profile per part)
                 c_, l_, h_ = self.r_parts
                 vkw = dict(V=V) if V > 1 else {}
-                ops._timed("dspark_ctx", c_, caps, ipd, fpd, self.fc_s, self.hn_w, self.kp, self.vp, self.kn,
-                           self.RK, self.RV, self.RP, pv, CH=meta["CH"], S=meta["S"], ag=ops.coll.ag, **vkw, **kw)
+                self._launch("dspark_ctx", c_, caps, ipd, fpd, self.fc_s, self.hn_w, self.kp, self.vp, self.kn,
+                             self.RK, self.RV, self.RP, pv, CH=meta["CH"], S=meta["S"], ag=ops.coll.ag, **vkw, **kw)
                 if not meta["mode"]:
                     out = torch.zeros(self.n + 1 + meta["S"], dtype=torch.long)
                     continue
-                x_, kg_, e_ = ops._timed("dspark_layers", l_, ipd, fpd, pair, self.Lw, ops.emb, ops.vlo, self.w1,
-                                         self.RK, self.RV, self.RP, pv, CH=meta["CH"], S=meta["S"],
-                                         mode=meta["mode"], world=ops.layout.world, mask_id=self.mask_id,
-                                         window=self.window, tq=self.tq, ar=ops.coll.ar, **vkw, **rk, **kw)
+                x_, kg_, e_ = self._launch("dspark_layers", l_, ipd, fpd, pair, self.Lw, ops.emb, ops.vlo, self.w1,
+                                           self.RK, self.RV, self.RP, pv, CH=meta["CH"], S=meta["S"],
+                                           mode=meta["mode"], world=ops.layout.world, mask_id=self.mask_id,
+                                           window=self.window, tq=self.tq, ar=ops.coll.ar, **vkw, **rk, **kw)
                 out = ops._timed("dspark_head", h_, x_, kg_, e_, self.norm_w, ops.out, self.w1, self.w2s, ops.vlo,
                                  N=self.n, world=ops.layout.world, eps=self.eps, mm=self.mm, ag=ops.coll.ag,
                                  w1rep=self.w1_rep)
                 continue
-            out = ops._timed("dspark_spec", self.r_spec, caps, ipd, fpd, pair, self.fc_s,
-                             self.hn_w, self.kp, self.vp, self.kn, self.Lw, self.norm_w, ops.emb, ops.vlo, ops.out,
-                             self.w1, self.w2s, self.RK, self.RV, self.RP, pv, world=ops.layout.world,
-                             mask_id=self.mask_id, window=self.window, tq=self.tq, ar=ops.coll.ar, ag=ops.coll.ag,
-                             **rk, **dict(kw, **meta))
+            out = self._launch("dspark_spec", self.r_spec, caps, ipd, fpd, pair, self.fc_s,
+                               self.hn_w, self.kp, self.vp, self.kn, self.Lw, self.norm_w, ops.emb, ops.vlo, ops.out,
+                               self.w1, self.w2s, self.RK, self.RV, self.RP, pv, world=ops.layout.world,
+                               mask_id=self.mask_id, window=self.window, tq=self.tq, ar=ops.coll.ar, ag=ops.coll.ag,
+                               **rk, **dict(kw, **meta))
         self._t["launch_ms"] = (_t.perf_counter() - t0) * 1e3
         self._t["calls"] = len(calls)
         if not calls:
@@ -812,11 +851,13 @@ def warm_cases(prof, ops, groups: int, ctx: list, plan: list | None = None) -> l
     SP tails must not compile on demand) or, without a plan, the SP prefill at the full chunk. Drafter._check_warm
     logs any step whose parts are not warmed."""
     d = getattr(ops, "dspark", None)
-    if d is not None and getattr(d, "max_track", 0):  # batched DSPARK (C32): its own cases
+    switches = getattr(d, "switches", False)  # C1 (dspark/switch.py): the lone cases below and the batched steps'
+    if d is not None and getattr(d, "max_track", 0) and not switches:  # batched DSPARK (C32): its own cases
         from .batch_drafter import warm_cases_b
         return warm_cases_b(prof, ops, groups, ctx, plan=plan)
     if d is None or groups < 2:
         return []
+    more = d.warm_cases_wide(groups, ctx, plan) if switches else []
     cx = max(ctx[0] if ctx else 1024, 1024)
     dec = dict(kind="decode", B=1, n=1, ctx=cx)
     out = [dict(kind="spec_verify", B=1, n=1, ctx=cx, label=f"spec_verify-N{d.n}-ctx{cx}", tag="verify", plain=dec),
@@ -844,7 +885,7 @@ def warm_cases(prof, ops, groups: int, ctx: list, plan: list | None = None) -> l
             c["key"] = repr(("dspark", c["tag"], d.n) + tuple(ops.shape_key(c["plain"])))
             c["dups"], c["parts"] = [], sorted(parts)
             res.append(c)
-    return res
+    return res + more
 
 
 def warm_ahead(engine, c: dict, step: int, groups: int, global_pages: int, local_pages: int, cp: int = 1):

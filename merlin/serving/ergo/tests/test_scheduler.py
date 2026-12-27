@@ -174,8 +174,11 @@ def test_c1_and_c32_profile_config():
     e1 = _env("C1")
     assert e1["ERGO_DECODE_ROWS"].split(",")[0] == "1" and e1["ERGO_DECODE_ATTN_ROWS"].split(",")[0] == "8"
     assert e1["ERGO_GATE_PRE"] == "1" and e1["ERGO_PIPELINE"] == "1"
-    assert p1.dspark_n == 3 and p1.dspark_batch == 0
+    assert p1.dspark_n == 3 and p1.dspark_batch == 2 and p1.dspark_track_per_group == 1
+    assert o1["block_rows"] == "32:2" and p1.global_pages == 1850
     assert e1["ERGO_DSPARK_WINDOW"] == "32768" and e1["ERGO_DSPARK_AHEAD"] == "1"
+    assert e1["ERGO_DECODE_ROWS"].split(",")[1] == e1["ERGO_MOE_DECODE_MAX_ROWS"] == "32"
+    assert e1["ERGO_MOE_DECODE_1PASS"] == "1" and e1["ERGO_CP_SHARED_S"] == "4"
 
     p32 = S.get("C32F8")
     o32 = dict(o.split("=", 1) for o in p32.engine_options.split(";"))
