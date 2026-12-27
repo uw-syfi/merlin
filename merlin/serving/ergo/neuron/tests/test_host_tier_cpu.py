@@ -188,3 +188,16 @@ def test_the_counters_reach_the_state(monkeypatch):
     r.engine.ops.run_ops([])
     s = r.host_tier()
     assert s["grown_chunks"] == 1 and s["peak_slots"]["g"] == A.next
+
+
+def test_the_bench_runs(tmp_path):
+    import json
+
+    from merlin.serving.ergo.bench import host_tier_bench as B
+
+    a = ["--out", str(tmp_path), "--ranks", "2", "--gib", "0.07", "--pages", "4", "--gap-ms", "0", "--temp-mib", "1"]
+    assert B.main([*a, "--floor-gib", "1"]) == 0
+    arms = {x["arm"]: x for x in json.loads((tmp_path / "host_tier_bench.json").read_text())["arms"]}
+    assert set(arms) == set(B.ARMS) and all(x["ms_per_page"] > 0 for x in arms.values())
+    assert arms["grow"]["chunk_ms"]["n"] > 0 and arms["reserve"]["chunk_ms"]["n"] == 0
+    assert B.main([*a, "--floor-gib", "100000000"]) == 5
