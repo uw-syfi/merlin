@@ -46,9 +46,8 @@ def test_moe_ep_prefill_sim(T, seed, qb, Hd):
     assert err < 5e-3, err
 
 
-@pytest.mark.parametrize("skewed,pb,xe", [(False, False, False), (True, False, False), (True, True, False),
-                                         (False, False, True), (True, True, True)])
-def test_moe_ep_prefill_dense_sim(skewed, pb, xe):
+@pytest.mark.parametrize("skewed,xe", [(False, False), (True, False), (False, True), (True, True)])
+def test_moe_ep_prefill_dense_sim(skewed, xe):
     """Dense combine mode: weighted route rows added into per-program fp32 planes (DMA RMW scatter); the sum of the
     planes == the routed reference of this rank's experts for every token."""
     from merlin.serving.ergo.neuron.ops.moe_prefill_nki import moe_ep_prefill
@@ -71,13 +70,11 @@ def test_moe_ep_prefill_dense_sim(skewed, pb, xe):
     o = nki.simulate(nki.jit(moe_ep_prefill))[2](bf(x if xe else xa), f8(ka["up"]), ka["up_s2t"].numpy(),
                                                   f8(ka["down"]), dn_s.numpy(), nw.numpy(), tb["item_e"].numpy(),
                                                   tb["item_src"].numpy(), tb["n_items"].numpy(),
-                                                  slot_w=tb["slot_w"].view(W, 128).numpy(), planes_bf16=pb,
+                                                  slot_w=tb["slot_w"].view(W, 128).numpy(),
                                                   x_exact=xe)
     o = np.asarray(o)
-    if pb:
-        o = torch.from_numpy(o.view(np.uint16).astype(np.int32)).to(torch.int16).view(torch.bfloat16).float()
-    else:
-        o = torch.from_numpy(o.astype(np.float32))
+    assert o.dtype == np.float32, o.dtype  # bf16 inputs, fp32 accumulation
+    o = torch.from_numpy(o)
     o = o.view(2, T + 1, Hd)
     got = o[:, :T].sum(0)
     ref = routed_ref(x, ids, w, local, up, up_s, down, dn_s, nw)
@@ -85,7 +82,7 @@ def test_moe_ep_prefill_dense_sim(skewed, pb, xe):
     assert err < 5e-3, err
 
 
-def _dense_planes(x, ids, w, local, ka, dn_s, nw, W, det, pb=True, bal=False, fepi=True, **kw):
+def _dense_planes(x, ids, w, local, ka, dn_s, nw, W, det, bal=False, fepi=True, **kw):
     from merlin.serving.ergo.neuron.ops.moe_prefill_nki import moe_ep_prefill
     T, Hd = x.shape
     tb = (
@@ -96,13 +93,11 @@ def _dense_planes(x, ids, w, local, ka, dn_s, nw, W, det, pb=True, bal=False, fe
     o = nki.simulate(nki.jit(moe_ep_prefill))[2](bf(x), f8(ka["up"]), ka["up_s2t"].numpy(), f8(ka["down"]),
                                                   dn_s.numpy(), nw.numpy(), tb["item_e"].numpy(),
                                                   tb["item_src"].numpy(), tb["n_items"].numpy(),
-                                                  slot_w=tb["slot_w"].numpy(), planes_bf16=pb, x_exact=True,
+                                                  slot_w=tb["slot_w"].numpy(), x_exact=True,
                                                   fepi=fepi, **kw)
     o = np.asarray(o)
-    if pb:
-        o = torch.from_numpy(o.view(np.uint16).astype(np.int32)).to(torch.int16).view(torch.bfloat16).float()
-    else:
-        o = torch.from_numpy(o.astype(np.float32))
+    assert o.dtype == np.float32, o.dtype  # bf16 inputs, fp32 accumulation
+    o = torch.from_numpy(o)
     o = o.view(2, T + 1, Hd)
     return o[0, :T] + o[1, :T], tb
 
@@ -110,7 +105,7 @@ def _dense_planes(x, ids, w, local, ka, dn_s, nw, W, det, pb=True, bal=False, fe
 @pytest.mark.parametrize("E_L", [4, 3])
 def test_prefill_det_tables_batch_independent_sim(E_L):
     """det tables (expert e -> LNC program e % 2, expert order, equal padded trip counts): a token's routed output
-    with bf16 planes is BITWISE the same whatever else is in the batch, and matches the reference."""
+    is BITWISE the same whatever else is in the batch, and matches the reference."""
     from merlin.serving.ergo.neuron.engine.moe_kl import prefill_capacity_static
     g = torch.Generator().manual_seed(17)
     Hd, I, E, k = 2048, 256, 16, 4
@@ -225,15 +220,14 @@ def test_moe_ep_prefill_opt_bitwise_sim(E_L, mode, qb, Hd, I):
     sim_moe = nki.simulate(nki.jit(moe_ep_prefill))[2]
     o_base = sim_moe(
         bf(x), f8(ka["up"]), ka["up_s2t"].numpy(), f8(ka["down"]), dn_s.numpy(), nw.numpy(),
-        ie, isrc, ni, dn_qb=qb, slot_w=sw, planes_bf16=True, x_exact=True,
+        ie, isrc, ni, dn_qb=qb, slot_w=sw, x_exact=True,
         up_run=2048, dn_run=2048, nr_up=8, nr_dn=8, dq=0,
     )
     o_opt = sim_moe(
         bf(x), f8(ka["up"]), ka["up_s2t"].numpy(), f8(ka["down"]), dn_s.numpy(), nw.numpy(),
-        ie, isrc, ni, dn_qb=qb, slot_w=sw, planes_bf16=True, x_exact=True,
+        ie, isrc, ni, dn_qb=qb, slot_w=sw, x_exact=True,
     )
-    b_bf = torch.from_numpy(np.asarray(o_base).view(np.uint16).astype(np.int32)).to(torch.int16).view(torch.bfloat16)
-    o_bf = torch.from_numpy(np.asarray(o_opt).view(np.uint16).astype(np.int32)).to(torch.int16).view(torch.bfloat16)
+    b_bf, o_bf = (torch.from_numpy(np.asarray(o)) for o in (o_base, o_opt))
     b_valid = b_bf.view(2, T + 1, Hd)[:, :T]
     o_valid = o_bf.view(2, T + 1, Hd)[:, :T]
     assert torch.equal(o_valid, b_valid)
@@ -287,8 +281,7 @@ def test_prefill_det_balanced_tables(T, frac, E_L):
             assert torch.equal(a[k_], b[k_]), k_
 
 
-@pytest.mark.parametrize("pb", [True, False])
-def test_prefill_det_balanced_bitwise_sim(pb):
+def test_prefill_det_balanced_bitwise_sim():
     """Balanced det tables cut trip count on a hot slot and produce BITWISE identical routed partial."""
     from merlin.serving.ergo.neuron.engine.moe_kl import prefill_capacity_static
     g = torch.Generator().manual_seed(37)
@@ -304,16 +297,16 @@ def test_prefill_det_balanced_bitwise_sim(pb):
     ids[:, 2] = torch.where(ids[:, 2] == 6, torch.full_like(ids[:, 2], 9), ids[:, 2])
     w = (torch.rand(T, k, generator=g) + 0.2).to(torch.bfloat16).float()
     W, _ = prefill_capacity_static(T, E_L, 1, 1, K=k)
-    got_a, ta = _dense_planes(x, ids, w, local, ka, dn_s, nw, W, det=True, pb=pb, bal=False)
-    got_b, tb = _dense_planes(x, ids, w, local, ka, dn_s, nw, W, det=True, pb=pb, bal=True)
+    got_a, ta = _dense_planes(x, ids, w, local, ka, dn_s, nw, W, det=True, bal=False)
+    got_b, tb = _dense_planes(x, ids, w, local, ka, dn_s, nw, W, det=True, bal=True)
     assert int(tb["n_items"][0]) < int(ta["n_items"][0]), (tb["n_items"], ta["n_items"])
     assert torch.equal(got_a, got_b), (got_a - got_b).abs().max()
     ref = routed_ref(x, ids, w, local, up, up_s, down, dn_s, nw)
     assert ((got_b - ref).norm() / ref.norm()).item() < 1e-2
 
 
-@pytest.mark.parametrize("pb,E_L", [(True, 4), (False, 4), (True, 3)])
-def test_prefill_fepi_bitwise_sim(pb, E_L):
+@pytest.mark.parametrize("E_L", [4, 3])
+def test_prefill_fepi_bitwise_sim(E_L):
     """FEPI (faster per-item epilogue) produces BITWISE identical planes to the original epilogue."""
     from merlin.serving.ergo.neuron.engine.moe_kl import prefill_capacity_static
     g = torch.Generator().manual_seed(41)
@@ -327,8 +320,8 @@ def test_prefill_fepi_bitwise_sim(pb, E_L):
     ids = torch.stack([torch.randperm(E, generator=g)[:k] for _ in range(T)])
     w = (torch.rand(T, k, generator=g) + 0.2).to(torch.bfloat16).float()
     W, _ = prefill_capacity_static(T, E_L, 1, 1, K=k)
-    a, _ = _dense_planes(x, ids, w, local, ka, dn_s, nw, W, det=True, pb=pb, fepi=False)
-    b, _ = _dense_planes(x, ids, w, local, ka, dn_s, nw, W, det=True, pb=pb, fepi=True)
+    a, _ = _dense_planes(x, ids, w, local, ka, dn_s, nw, W, det=True, fepi=False)
+    b, _ = _dense_planes(x, ids, w, local, ka, dn_s, nw, W, det=True, fepi=True)
     assert torch.equal(a, b), (a - b).abs().max()
     ref = routed_ref(x, ids, w, local, up, up_s, down, dn_s, nw)
     assert ((b - ref).norm() / ref.norm()).item() < 1e-2
@@ -364,43 +357,44 @@ def test_prefill_pipe_bitwise_sim(case):
     def run(pipe):
         return np.asarray(sim(bf(x), f8(ka["up"]), ka["up_s2t"].numpy(), f8(ka["down"]), dn_s.numpy(), nw.numpy(),
                               tb["item_e"].numpy(), tb["item_src"].numpy(), tb["n_items"].numpy(),
-                              slot_w=tb["slot_w"].numpy(), dn_qb=qb, planes_bf16=True, x_exact=True, fepi=True,
-                              pipe=pipe)).view(np.uint16)
+                              slot_w=tb["slot_w"].numpy(), dn_qb=qb, x_exact=True, fepi=True,
+                              pipe=pipe))
 
     a, b = run(False), run(True)
     n = int(tb["n_items"][0])
     assert n == {"one_item": 1, "empty": 0}.get(case, n) and (n > 1 or case in ("one_item", "empty")), n
-    assert np.array_equal(a, b), int((a != b).sum())
+    assert np.array_equal(a, b, equal_nan=True), int((a != b).sum())  # (row T, never read, may hold NaN in both)
+    assert np.isfinite(a.reshape(2, T + 1, Hd)[:, :T]).all()
     if case != "empty":
-        assert np.abs(a.astype(np.int32)).sum() > 0
+        assert a.dtype == np.float32 and np.nansum(np.abs(a)) > 0
 
 
-def test_prefill_routed_bf16_bitwise_sim():
-    """Summing the two bf16 prefill planes directly in bf16 is bitwise equal to fp32 sum rounded to bf16."""
+def test_prefill_planes_accumulate_fp32_sim():
+    """Routes of one token add up in fp32: the planes equal the sum of each expert's own planes to fp32 rounding, which
+    a bf16 accumulation of the same routes misses by far."""
     from merlin.serving.ergo.neuron.engine.moe_kl import prefill_capacity_static
-    from merlin.serving.ergo.neuron.ops.moe_prefill_nki import moe_ep_prefill
     g = torch.Generator().manual_seed(43)
-    T, Hd, I, E, E_L, k = 160, 2048, 256, 16, 4, 4
+    T, Hd, I, E_L, k = 160, 2048, 256, 4, 8
     local = torch.tensor([1, 4, 6, 7])
     up, down = rand_fp8(g, E_L, Hd, I), rand_fp8(g, E_L, I, Hd)
     up_s, dn_s = rand_pow2(g, E_L, I, lo=-12, hi=-8), rand_pow2(g, E_L, Hd, lo=-10, hi=-6)
     nw = 1 + 0.1 * torch.randn(E_L, Hd, generator=g)
     ka = moe_layout.kernel_args(up, up_s, down, dn_s, nprog=2)
     x = torch.randn(T, Hd, generator=g).to(torch.bfloat16)
-    ids = torch.stack([torch.randperm(E, generator=g)[:k] for _ in range(T)])
+    ids = torch.cat([local, torch.tensor([0, 2, 3, 5])]).expand(T, k).contiguous()  # every token hits all 4 experts
     w = (torch.rand(T, k, generator=g) + 0.2).to(torch.bfloat16).float()
     W, _ = prefill_capacity_static(T, E_L, 1, 1, K=k)
-    tb = moe.prefill_tables_det_balanced(ids, w, local, W)
-    out = nki.simulate(nki.jit(moe_ep_prefill))[2](
-        bf(x), f8(ka["up"]), ka["up_s2t"].numpy(), f8(ka["down"]), dn_s.numpy(), nw.numpy(),
-        tb["item_e"].numpy(), tb["item_src"].numpy(), tb["n_items"].numpy(),
-        slot_w=tb["slot_w"].numpy(), planes_bf16=True, x_exact=True, fepi=True,
-    )
-    pv = torch.from_numpy(np.asarray(out).view(np.uint16).astype(np.int32)).to(torch.int16).view(torch.bfloat16)
-    pv = pv.view(2, T + 1, Hd)
-    got_bf16 = pv[0, :T] + pv[1, :T]
-    ref_bf16 = (pv[0, :T].float() + pv[1, :T].float()).to(torch.bfloat16)
-    assert torch.equal(got_bf16, ref_bf16), (got_bf16.float() - ref_bf16.float()).abs().max()
+
+    def planes(ids):
+        return _dense_planes(x, ids, w, local, ka, dn_s, nw, W, det=True, bal=True, pipe=True)[0]
+
+    one = torch.stack([planes(torch.where(ids == e, ids, torch.full_like(ids, 15))) for e in local.tolist()])
+    want, size = one.double().sum(0), one.abs().double().sum(0) + 1e-30
+    assert ((planes(ids).double() - want).abs() / size).max().item() < 4 * 2.0 ** -24
+    low = one[0].to(torch.bfloat16)
+    for o in one[1:]:
+        low = low + o.to(torch.bfloat16)
+    assert ((low.double() - want).abs() / size).max().item() > 2.0 ** -10
 
 
 def _bal_case(case):
@@ -462,3 +456,77 @@ def test_prefill_tables_nki_balance_kernel_bitwise_sim(case):
 
 
 
+
+
+@pytest.mark.parametrize("T,case", [(400, "mixed"), (256, "mixed"), (60, "short"), (300, "empty")])
+def test_prefill_shared_fold_sim(T, case):
+    """`shared=` returns [plane 0 + plane 1 | fp32(shared)] per row, bitwise what the two separate planes give: the last
+    tile partial or full, a table that fills one tile only, and no local routes."""
+    from merlin.serving.ergo.neuron.engine.moe_kl import prefill_capacity_static
+    from merlin.serving.ergo.neuron.ops.moe_prefill_nki import moe_ep_prefill
+    g = torch.Generator().manual_seed(67)
+    Hd, I, E, E_L, k = 2048, 256, 16, 4, 4
+    local = torch.tensor([1, 4, 6, 7])
+    up, down = rand_fp8(g, E_L, Hd, I), rand_fp8(g, E_L, I, Hd)
+    up_s, dn_s = rand_pow2(g, E_L, I, lo=-12, hi=-8), rand_pow2(g, E_L, Hd, lo=-10, hi=-6)
+    nw = 1 + 0.1 * torch.randn(E_L, Hd, generator=g)
+    ka = moe_layout.kernel_args(up, up_s, down, dn_s, nprog=2, qblocked=True)
+    x = torch.randn(T, Hd, generator=g).to(torch.bfloat16)
+    sh = torch.randn(T, Hd, generator=g).to(torch.bfloat16)
+    ids = torch.stack([torch.randperm(E, generator=g)[:k] for _ in range(T)])
+    if case == "empty":
+        ids = torch.where(torch.isin(ids, local), torch.full_like(ids, 15), ids)
+    w = (torch.rand(T, k, generator=g) + 0.2).to(torch.bfloat16).float()
+    W, _ = prefill_capacity_static(T, E_L, 1, 1, K=k)
+    tb = moe.prefill_tables_det_balanced(ids, w, local, W)
+    sim = nki.simulate(nki.jit(moe_ep_prefill))[2]
+    args = (bf(x), f8(ka["up"]), ka["up_s2t"].numpy(), f8(ka["down"]), dn_s.numpy(), nw.numpy(), tb["item_e"].numpy(),
+            tb["item_src"].numpy(), tb["n_items"].numpy())
+    kw = dict(slot_w=tb["slot_w"].numpy(), dn_qb=True, x_exact=True, fepi=True, pipe=True)
+    pv = np.asarray(sim(*args, **kw)).reshape(2, T + 1, Hd)[:, :T]
+    got = np.asarray(sim(*args, shared=bf(sh), **kw))
+    assert got.dtype == np.float32 and got.shape == (T, 2 * Hd)
+    assert np.array_equal(got[:, :Hd], pv[0] + pv[1]) and np.array_equal(got[:, Hd:], sh.float().numpy())
+
+
+def test_prefill_self_test_passes_and_fails(monkeypatch):
+    """The start-up self-test on the simulator: passes on the kernels, raises when one half of the output is off."""
+    from merlin.serving.ergo.neuron.engine import moe_kl
+    from merlin.serving.ergo.neuron.ops import moe_device as MD
+    g = torch.Generator().manual_seed(71)
+    Hd, I, E, E_L = 2048, 256, 16, 4
+    L = MD.ep_layer_weights(rand_fp8(g, E_L, Hd, I), rand_pow2(g, E_L, I, lo=-12, hi=-8), rand_fp8(g, E_L, I, Hd),
+                            rand_pow2(g, E_L, Hd, lo=-10, hi=-6), 1 + 0.1 * torch.randn(E_L, Hd, generator=g),
+                            torch.randn(Hd, E, generator=g).to(torch.bfloat16), torch.zeros(E), list(range(E_L)))
+    L["local"] = torch.arange(4, 8)
+    L["local_rep"] = L["local"].float().view(1, -1).repeat(128, 1)
+
+    def kern(name):
+        import nki
+        from merlin.serving.ergo.neuron.ops import moe_ep_nki, moe_prefill_nki, moe_prefill_tables_nki
+        f = {"ep_prefill": moe_prefill_nki.moe_ep_prefill, "prefill_tables": moe_prefill_tables_nki.prefill_tables_kernel,
+             "ep_decode": moe_ep_nki.moe_ep_decode}[name]
+        sim = nki.simulate(nki.jit(f))[2]
+
+        def conv(v):
+            if not isinstance(v, torch.Tensor):
+                return v
+            return bf(v) if v.dtype == torch.bfloat16 else f8(v) if v.dtype == torch.float8_e4m3fn else v.numpy()
+
+        def run(*a, **k):
+            out = sim(*[conv(v) for v in a], **{n: conv(v) for n, v in k.items()})
+            out = out if isinstance(out, (tuple, list)) else (out,)
+            t = tuple(torch.from_numpy(np.asarray(o)) for o in out)
+            if name == "ep_prefill":
+                t[0][off[0]] += off[1]
+            return t if len(t) > 1 else t[0]
+        return None, None, run
+    monkeypatch.setattr(MD, "_kern", kern)
+    off = ((0, 0), 0.0)
+    assert moe_kl.prefill_self_test(L, "cpu", 384) < 1e-2
+    off = ((slice(0, 128), slice(0, Hd)), 1.0)
+    with pytest.raises(RuntimeError, match="rows 0..127"):
+        moe_kl.prefill_self_test(L, "cpu", 384)
+    off = ((5, Hd + 3), 1.0)
+    with pytest.raises(RuntimeError, match="shared half differs in 1 of 384"):
+        moe_kl.prefill_self_test(L, "cpu", 384)

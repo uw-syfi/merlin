@@ -182,7 +182,7 @@ def test_c1_and_c32_profile_config():
     assert o32["block"] == "1" and o32["local_attn"] == "torch" and o32["cp_prefill_flat"] == "2"
     e32 = _env("C32F8")
     assert e32.get("ERGO_PIPELINE", "0") == "0"
-    assert e32["ERGO_CP_FLAT_PAGES"] == "64" and e32["ERGO_MOE_DEC_RED_BF16"] == "1"
+    assert e32["ERGO_CP_FLAT_PAGES"] == "64"
     assert e32["ERGO_WARMUP_TRANSITIONS"] == "1" and e32["ERGO_WARMUP_PAST_GATE"] == "1"
     assert p32.dspark_n == 3 and p32.dspark_batch == 1 and "ERGO_DSPARK_WINDOW" not in e32
     from merlin.serving.ergo.service.spec_batch import BatchSpecScheduler
@@ -311,7 +311,7 @@ def test_c32b8_is_the_e4m1_bundle():
 
 def test_c32_is_the_c32s16_switch():
     """j1046 / fbdaee8 + #105: default C32 is s16mixk = C32S16 (16 slots/group, 256 local pages, 16 DP-local drafter
-    slots/group, 8,585 global pages) + ERGO_KV_SLAB=1 + THP_MEM_ALLOC_ENABLE=1 + dspark_adaptive (n=3/n=6 mix) +
+    slots/group, 8,112 global pages) + ERGO_KV_SLAB=1 + THP_MEM_ALLOC_ENABLE=1 + dspark_adaptive (n=3/n=6 mix) +
     ERGO_CP_SHARED_S=7 + ERGO_CP_FLAT_BANKS=2 + local_attn=nkiv, differing from C32S16 only in those fields."""
     from dataclasses import fields
     from merlin.serving.ergo.service.spec_batch import BatchSpecScheduler
@@ -319,7 +319,7 @@ def test_c32_is_the_c32s16_switch():
     a, s16 = S.PROFILES["C32"], S.PROFILES["C32S16"]
     p, env = S.get("C32"), _env("C32")
     assert (p.layout, p.global_pages, p.max_seqs, p.local_pages, p.dspark_n, p.dspark_track_per_group) == (
-        "v1cpsg8-c32-e4m1-s2000", 8585, 16, 256, 6, 16,
+        "v1cpsg8-c32-e4m1-s2000", 8112, 16, 256, 6, 16,
     )
     assert p.dspark_track_per_group >= p.max_seqs and env["ERGO_DSPARK_TRACK_PER_GROUP"] == "16"
     assert p.dspark_adaptive and env["ERGO_DSPARK_ADAPTIVE"] == "1"

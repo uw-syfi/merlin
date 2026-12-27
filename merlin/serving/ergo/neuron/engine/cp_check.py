@@ -11,7 +11,7 @@
 
     # the standard fr-restart case (run it before changing a default device path; j437 / j444 / j451 caught the nki2
     # T=256 regression behind j397 / j412's fr flips, which every CPU test and the simulator passed):
-    export ERGO_MOE_ONE_COPY=1 ERGO_MOE_PLANES_BF16=1 ERGO_MOE_RED_BF16=1 ERGO_MOE_SCRATCH_OUT=0 \
+    export ERGO_MOE_ONE_COPY=1 ERGO_MOE_SCRATCH_OUT=0 \
            ERGO_DECODE_ROWS=8,64,256,1024
     python -m merlin.serving.ergo.neuron.engine.cp_check device --scenario fr-restart --layout v1cpsg-c32-t --global-pages 48 \
         --local-pages 64 --options '{"pack_idx": 0, "ship_cache": 0, "reuse_aout": 0, "block": 1, "cp_fixed_pages": 2048,

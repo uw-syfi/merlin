@@ -33,7 +33,6 @@ def moe_ep_prefill(
     n_items,
     dn_qb: bool = False,
     slot_w=None,
-    planes_bf16: bool = True,
     x_exact: bool | None = None,
     fepi: bool = True,
     up_run: int = UP_RUN,
@@ -43,19 +42,25 @@ def moe_ep_prefill(
     dq: int = 1,
     e4m1: int | bool = False,
     pipe: bool = False,
+    shared=None,
 ):
     """Dense-combine EP prefill kernel.
 
     Every routed item computes:
         z = x @ up[e]; h = bf16(relu(z)**2 * up_scale**2)
         y = h @ down[e]; o = bf16(rmsnorm(y * ds[e]) * nw[e])
-    and scatter-adds `slot_w * o` into program p's per-token plane (`planes [nprog * (T + 1), H]`).
+    and scatter-adds `slot_w * o` into program p's per-token plane (`planes [nprog * (T + 1), H]`): bf16 inputs `o`,
+    fp32 accumulation.
     Uses 8 KiB HWDGE weight-DMA runs (`up_run=8192`, `dn_run=8192` under `dn_qb=True`) over a shared
     weight ring buffer on the Sync HWDGE queue (`dq=1`) so ScalarE remains free for PSUM evacuations.
     `fepi=True` (default): precomputes per-expert hi+lo norm weights once into per-program HBM scratch and
     DMA-broadcasts `ds`/`nw` over partitions per item (bitwise equal to `fepi=False`).
     `pipe=True` (dense / x_exact / fepi only): software-pipelines the item loop so item k-1's epilogue and item
     k+1's x gather + transposes overlap item k's GEMMs (bitwise equal to `pipe=False`; see the loop below).
+    `shared` [T, H] bf16 (dense form): the two planes are interleaved in one [T, 2 * H] output and folded in place
+    after a core barrier: columns [0, H) = plane 0 + plane 1, columns [H, 2 * H) = fp32(shared). That is the world
+    reduction's operand as it stands (no spare row: a slice would be copied), without a second [T, 2 * H] fp32 buffer
+    next to the planes (256 MiB at T = 4,096).
     `nr_up` / `nr_dn` default to 4 ring slots (8 with `pipe` and `e4m1`).
     """
     T1, H = x_all.shape
@@ -97,19 +102,25 @@ def moe_ep_prefill(
     T = T1 if x_exact else T1 - 1
     T1 = T + 1
 
+    fold = shared is not None
+    assert not fold or (dense and nprog == 2 and tuple(shared.shape) == (T, H)), (dense, nprog)
     if dense:
-        o = nl.ndarray((nprog * T1, H), dtype=bf16 if planes_bf16 else f32, buffer=nl.shared_hbm)
+        # plane q, row r: row r of columns [q * H, (q + 1) * H) when folded, else row q * T1 + r
+        o = nl.ndarray((T, nprog * H) if fold else (nprog * T1, H), dtype=f32, buffer=nl.shared_hbm)
+        o_row, o_off = (nprog * H, p * H) if fold else (H, p * T1 * H)
         d_i = nl.ndarray((P, 1), dtype=nl.int32, buffer=nl.sbuf)
         src_f = nl.ndarray((P, 1), dtype=f32, buffer=nl.sbuf)
         vld = nl.ndarray((P, 1), dtype=f32, buffer=nl.sbuf)
         w_sl = nl.ndarray((P, 1), dtype=f32, buffer=nl.sbuf)
-        zt = nl.ndarray((P, H), dtype=bf16 if planes_bf16 else f32, buffer=nl.sbuf)
+        zt = nl.ndarray((P, H), dtype=f32, buffer=nl.sbuf)
         nisa.memset(dst=zt, value=0.0)
 
         def zero_plane(**dkw):
-            for r0 in range(0, T1, P):
-                nr = min(P, T1 - r0)
-                nisa.dma_copy(dst=o[p * T1 + r0 : p * T1 + r0 + nr, :], src=zt[0:nr, :], **dkw)
+            rows = T if fold else T1
+            for r0 in range(0, rows, P):
+                nr = min(P, rows - r0)
+                dst = o[r0 : r0 + nr, p * H : (p + 1) * H] if fold else o[p * T1 + r0 : p * T1 + r0 + nr, :]
+                nisa.dma_copy(dst=dst, src=zt[0:nr, :], **dkw)
 
         if not pz:
             zero_plane()
@@ -450,7 +461,7 @@ def moe_ep_prefill(
             if pos_t is not None:
                 load_w(pos_t)
             nisa.tensor_scalar(dst=y_sb, data=o_sb, op0=nl.multiply, operand0=w_sl)
-            plane = o.ap(pattern=[[H, P], [1, H]], offset=p * T1 * H, vector_offset=d_t, indirect_dim=0)
+            plane = o.ap(pattern=[[o_row, P], [1, H]], offset=o_off, vector_offset=d_t, indirect_dim=0)
             nisa.dma_compute(dst=plane, srcs=[plane, y_sb], reduce_op=nl.add, oob_mode=nisa.oob_mode.skip)
         else:
             nisa.dma_copy(
@@ -459,6 +470,23 @@ def moe_ep_prefill(
                 dge_mode=hw,
                 engine=nisa.engine.sync,
             )
+
+    def fold_planes():
+        """Rows [0, T) in tiles of P, alternating between the programs and between two sets of tile buffers."""
+        nisa.core_barrier(o, (0, 1))
+        qs = (nisa.engine.sync, nisa.engine.scalar)
+        a = [nl.ndarray((P, H), dtype=f32, buffer=nl.sbuf) for _ in range(2)]
+        b = [nl.ndarray((P, H), dtype=f32, buffer=nl.sbuf) for _ in range(2)]
+        s = [nl.ndarray((P, H), dtype=bf16, buffer=nl.sbuf) for _ in range(2)]
+        for k, r0 in enumerate(range(p * P, T, nprog * P)):
+            nr, i = min(P, T - r0), k % 2
+            nisa.dma_copy(dst=a[i][0:nr, :], src=o[r0 : r0 + nr, 0:H], dge_mode=hw, engine=qs[0])
+            nisa.dma_copy(dst=b[i][0:nr, :], src=o[r0 : r0 + nr, H : 2 * H], dge_mode=hw, engine=qs[1])
+            nisa.dma_copy(dst=s[i][0:nr, :], src=shared[r0 : r0 + nr, :], dge_mode=hw, engine=qs[0])
+            nisa.tensor_tensor(dst=a[i][0:nr, :], data1=a[i][0:nr, :], data2=b[i][0:nr, :], op=nl.add)
+            nisa.tensor_copy(dst=b[i][0:nr, :], src=s[i][0:nr, :])
+            nisa.dma_copy(dst=o[r0 : r0 + nr, 0:H], src=a[i][0:nr, :], dge_mode=hw, engine=qs[0])
+            nisa.dma_copy(dst=o[r0 : r0 + nr, H : 2 * H], src=b[i][0:nr, :], dge_mode=hw, engine=qs[1])
 
     def body(_):
         load_meta(pos, eid)
@@ -497,6 +525,8 @@ def moe_ep_prefill(
 
     if not pipe:
         nl.fori_loop(0, n_reg, body)
+        if fold:
+            fold_planes()
         return o
 
     # Software-pipelined item loop (`pipe=True`). Iteration k runs the GEMMs of item k while the engines that idle
@@ -547,4 +577,6 @@ def moe_ep_prefill(
 
     nl.fori_loop(0, n_reg, body_pipe)
     epilogue(d_s)
+    if fold:
+        fold_planes()
     return o

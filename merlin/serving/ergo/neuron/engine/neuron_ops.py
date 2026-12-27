@@ -823,6 +823,10 @@ class NeuronOps:
         if getattr(self, "_nki_L_load", None):  # ERGO_MOE_ONE_COPY: torch MoE reads the kernel copy (moe_kl.py)
             self._free_torch_experts = True
             self._nki_moe_init()
+            Lk = next(iter(self._nki_L_load.values()))
+            if str(device) != "cpu" and Lk.get("lr") and self.e_per <= 16:
+                from .moe_kl import prefill_self_test
+                log(f"prefill MoE kernel self-test ok (rel {prefill_self_test(Lk, device, layout.attn_dp * 1024):.1e})")
         # KV pools: [pages * 128, kvh, D] per layer; the last page is scratch (never allocated by the scheduler)
         self.gp, self.lp = global_pages, local_pages
         self.pools = {}
@@ -2220,8 +2224,15 @@ class Coll:
         dist.all_to_all_single(o, t, group=g)
         return o
 
+    @staticmethod
+    def _fp32(t):
+        """Sums run in fp32: a collective accumulates in its input's dtype (bf16 values are widened by the caller)."""
+        if t.is_floating_point() and t.dtype != torch.float32:
+            raise TypeError(f"reduction input must be fp32, got {t.dtype}")
+
     def rs(self, t, name):
         import torch.distributed._functional_collectives as fc
+        self._fp32(t)
         g = self.groups[name]
         if g is None:
             return t
@@ -2245,19 +2256,21 @@ class Coll:
         sel = (getattr(self, "gsel", None) or {}).get(n)
         return t.index_select(0, sel) if sel is not None else t.narrow(0, self.g * n, n)
 
-    def red(self, t):
+    def red(self, t, then=lambda rows: rows):
+        """`then`: a row-wise function of the reduced rows, applied before the all-gather."""
         if self.dp == 1:
-            return self.ar(t, "world")
+            return then(self.ar(t, "world"))
         if t.shape[0] % self.world:  # small decode row buckets (dp * R < world): all-reduce, keep this group's rows
             n = t.shape[0] // self.dp
             sel = (getattr(self, "gsel", None) or {}).get(n)
             if sel is not None:
-                return self.ar(t, "world").index_select(0, sel)
-            return self.ar(t, "world").narrow(0, self.g * n, n)
-        return self.ag(self.rs(t, "world"), "attn_tp")
+                return then(self.ar(t, "world").index_select(0, sel))
+            return then(self.ar(t, "world").narrow(0, self.g * n, n))
+        return self.ag(then(self.rs(t, "world")), "attn_tp")
 
     def ar(self, t, name):
         import torch.distributed._functional_collectives as fc
+        self._fp32(t)
         g = self.groups[name]
         if g is not None and self.sync:
             return self._sync_ar(t, g)

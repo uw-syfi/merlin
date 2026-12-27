@@ -103,7 +103,7 @@ PROFILES: dict[str, Profile] = {
                           dspark_batch_env="ERGO_DECODE_ROWS=8,16,64,256,1024;ERGO_MOE_DECODE_1PASS=1;"
                                            "ERGO_MOE_DECODE_MAX_ROWS=16;ERGO_CP_SHARED_S=4"),
     # Throughput profile (concurrency 32, Profile v4 verified j884): FP8 global KV with 256k gated split,
-    # host KV tier, NKI decode/prefill MoE with bf16 decode reduction, batched CP prefill (cp_prefill_flat=2,
+    # host KV tier, NKI decode/prefill MoE, batched CP prefill (cp_prefill_flat=2,
     # FLAT_PAGES=64), warm-up transitions + past-gate warm-up, local_attn=torch (j803: fused breaks batched verify),
     # and batched DSPARK speculative decoding (dspark_n=3, dspark_batch=1, BF16 draft rings, 3600 pages).
     # Plain decode is one override away: ERGO_PROFILE_OVERRIDES=dspark_n=0 (3900 pages, base scheduler).
@@ -116,7 +116,7 @@ PROFILES: dict[str, Profile] = {
                    engine_options="block=1;cp_fixed_pages=2048;moe_decode=nki;moe_prefill=nki2;"
                                   "block_prefill=1;local_attn=torch;cp_prefill_flat=2",
                    env="ERGO_MOE_ONE_COPY=1;ERGO_DECODE_ROWS=8,64,256,1024;ERGO_CP_FLAT_PAGES=64;"
-                       "ERGO_WARMUP_TRANSITIONS=1;ERGO_WARMUP_PAST_GATE=1;ERGO_MOE_DEC_RED_BF16=1",
+                       "ERGO_WARMUP_TRANSITIONS=1;ERGO_WARMUP_PAST_GATE=1",
                    dspark_batch_env="ERGO_DECODE_ROWS=8,16,32,64,256,1024;ERGO_MOE_DECODE_1PASS=1;"
                                     "ERGO_MOE_DECODE_MAX_ROWS=32;ERGO_CP_SHARED_S=4",
                    dspark_batch_global_pages=3600,
@@ -125,10 +125,11 @@ PROFILES: dict[str, Profile] = {
                    min_kv_context=720000),
     # Latency profile (concurrency 1): BF16 CP4 global KV, 16-layer decode blocks, fused local attention,
     # step pipelining, and pipelined DSPARK speculative decoding (n=3, 32k window).
-    # global_pages=1870 (verified j1013/j1017): drops band-2 peak HBM 23.558 -> 23.382 GiB (under 23.44 bar)
-    # with decode |delta| <= 0.63 ms and KV span 956,928 tokens (frontend caps max_tokens at the span).
+    # global_pages: what fits under the HBM bar at the serving peak (hbm.py; 1,870 pages were measured at 23.382 GiB in
+    # j1013 / j1017, before fp32 prefill planes). The frontend caps max_tokens at the KV span.
     "C1": Profile("C1", runner="neuron", layout="v1cp-c32", bench_concurrency=1, max_context=1048576,
-                  global_pages=1870, local_pages=64, host_pages=4096, max_seqs=2, prefill_chunk=1024,
+                  global_pages=hbm.fit_global_pages("C1", "bf16", 64, 1, 32768), local_pages=64, host_pages=4096,
+                  max_seqs=2, prefill_chunk=1024,
                   max_decode_rows=1, sp_prefill=True, dspark_n=3,
                   engine_options="block=16;cp_fixed_pages=2048;moe_decode=nki;moe_prefill=nki2;"
                                  "block_prefill=1;local_attn=fused",

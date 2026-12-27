@@ -132,13 +132,13 @@ def test_prefill_e4m1_bitwise_vs_fp8_sim(fepi, qb, mode, xkw):
         ids.to(torch.int32).numpy(), w.numpy(), lrep, W=W, balance=True,
     )
     sim = nki.simulate(nki.jit(moe_ep_prefill))[2]
-    kw = dict(dn_qb=qb, slot_w=sw, planes_bf16=True, x_exact=True, fepi=fepi, up_run=8192, dn_run=8192, dq=1)
+    kw = dict(dn_qb=qb, slot_w=sw, x_exact=True, fepi=fepi, up_run=8192, dn_run=8192, dq=1)
     o_ref = sim(bf(x), f8(upq), ka["up_s2t"].numpy(), f8(dnq), dn_s.numpy(), nw.numpy(), ie, isrc, ni, **kw)
     o_e4 = sim(bf(x), upk.numpy(), ka["up_s2t"].numpy(), dnk.numpy(), dn_s.numpy(), nw.numpy(), ie, isrc, ni,
                e4m1=mode, **kw, **xkw)
-    r = np.asarray(o_ref).view(np.uint16).reshape(2, T + 1, Hd)[:, :T]
-    o = np.asarray(o_e4).view(np.uint16).reshape(2, T + 1, Hd)[:, :T]
-    assert np.abs(r.astype(np.int32)).sum() > 0
+    r = np.asarray(o_ref).reshape(2, T + 1, Hd)[:, :T]
+    o = np.asarray(o_e4).reshape(2, T + 1, Hd)[:, :T]
+    assert r.dtype == np.float32 and np.abs(r).sum() > 0
     assert np.array_equal(o, r), int((o != r).sum())
 
 
