@@ -176,6 +176,7 @@ def test_c1_and_c32_profile_config():
     assert e1["ERGO_GATE_PRE"] == "1" and e1["ERGO_PIPELINE"] == "1"
     assert p1.dspark_n == 3 and p1.dspark_batch == 2 and p1.dspark_track_per_group == 1
     assert o1["block_rows"] == "32:2" and p1.global_pages == 1850
+    assert p1.sp_prefill and p1.sp_resume_min == 1024
     assert e1["ERGO_DSPARK_WINDOW"] == "32768" and e1["ERGO_DSPARK_AHEAD"] == "1"
     assert e1["ERGO_DECODE_ROWS"].split(",")[1] == e1["ERGO_MOE_DECODE_MAX_ROWS"] == "32"
     assert e1["ERGO_MOE_DECODE_1PASS"] == "1" and e1["ERGO_CP_SHARED_S"] == "4"
@@ -561,3 +562,35 @@ def test_frontend_absent_max_tokens_defaults_to_kv_span():
     assert r_def.status == 200 and r_small.status == 200
     assert r_too_long.status == 400 and "kv capacity" in r_too_long.text.lower() and "max_tokens" not in r_too_long.text
     assert submitted == [(20, 492), (20, 7)]
+
+
+def test_c1_long_follow_up_prefills_over_all_groups():
+    """C1 sp_resume_min=1024: a prefix-hit follow-up with >= 1024 uncached tokens runs SP prefill (one piece per DP
+    group, helper rings filled by one lsync); a shorter one stays in its group. Outputs equal plain greedy."""
+    from merlin.serving.ergo.dspark.stub import SpecStubRunner, expected
+    prof = replace(S.get("C1"), global_pages=96, local_pages=64, host_pages=0, max_context=16384)
+    base = prompts(1, seed=5, lo=4096, hi=4097)[0]
+    tail = prompts(1, seed=6, lo=3000, hi=3001)[0]
+    for uncached, sp in ((900, False), (3000, True)):
+        runner = SpecStubRunner(4, 96, 64, prof.max_seqs, n=prof.dspark_n)
+        cap = runner.kv_capacity()
+        sched = make_scheduler(prof, 4, cap["global_pages"], cap["local_pages"], max_seqs=cap["max_seqs"], cp=cap["cp"])
+        outs, groups = {}, []
+
+        def drain(rid):
+            while sched.reqs:
+                b = sched.schedule()
+                if b.kind == "prefill" and rid == 1:
+                    groups.append(len({s.group for s in b.seqs}))
+                for r, tok, _ in sched.complete(b, runner.step(b)):
+                    outs.setdefault(r, []).append(tok)
+        sched.add(0, base, 4, True)
+        drain(0)
+        sched.add(1, base + tail[:uncached], 6, True)
+        drain(1)
+        assert set(groups) == ({4} if sp else {1}), (uncached, groups)
+        assert sched.stats.get("sp_resumes", 0) == int(sp)
+        assert outs[1] == expected(base + tail[:uncached], 6)
+        assert sched.out_l == [0] * 4
+        for kv in sched.kv:
+            kv.check()
