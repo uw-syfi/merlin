@@ -26,6 +26,7 @@ import os
 
 import torch
 
+from .batch import sp_mode
 from .stripes import tokens_upto
 
 PAGE = 128
@@ -399,8 +400,8 @@ def prefill_index(per_group: list, Tq: int, smap, g: int, u: int, gp: int, devic
         if not any(span[name]):
             continue
         C = min(pow2_at_least(max(span[name]), 4), FLAT_PAGES)
-        if BLOCK_SP_C and sum(x is not None for x in per_group) > 1 and len({x.rid for x in per_group if x is not None}) == 1:
-            C = BLOCK_SP_C  # (an SP step's pieces: one request over the groups)
+        if BLOCK_SP_C and sp_mode([x for x in per_group if x is not None]):
+            C = BLOCK_SP_C  # (an SP step's pieces)
         for gg in range(ng):
             x = locs[gg]
             for c in range(-(-span[name][gg] // C)):

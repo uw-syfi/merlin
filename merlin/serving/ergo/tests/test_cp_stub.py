@@ -55,7 +55,7 @@ class SPStub(ErgoStubRunner):
 
 def _fr_run(knobs: dict, seed: int, records: int = 6, T: int = 96, churn: int = 4, host: int = 96, sched=None):
     if sched is None:
-        prof = replace(S.get("C32"), host_pages=host, **knobs)
+        prof = replace(S.get("C32"), **{"psp": False, "host_pages": host, **knobs})
         sched = Scheduler(prof, 4, 400, 127, host_pages=host, max_seqs=8, cp=8, split_from=96, split_rep=200)
     run = SPStub(4, sched.smap.total_ids(), 127, 8)
     rng = random.Random(seed)
@@ -113,10 +113,11 @@ def test_cp_split_fr_restarts_exact(knobs):
         assert sched.stats.get("sp_resumes", 0) > 0, sched.stats
 
 
-def test_cp_out_of_pages_preempts_not_crash():
+@pytest.mark.parametrize("psp", [False, True])
+def test_cp_out_of_pages_preempts_not_crash(psp):
     """CP layout: every free global page leaked mid-run -> the next allocation preempts (requeue with its generated
     tokens) instead of raising; outputs stay exact once the pages come back."""
-    prof = replace(S.get("C32"), host_pages=96, sp_prefill=True, sp_oldest=True, prefix_cache=True)
+    prof = replace(S.get("C32"), host_pages=96, sp_prefill=True, sp_oldest=True, prefix_cache=True, psp=psp)
     sched = Scheduler(prof, 4, 400, 127, host_pages=96, max_seqs=8, cp=8, split_from=96, split_rep=200)
     run = SPStub(4, sched.smap.total_ids(), 127, 8)
     rng = random.Random(5)

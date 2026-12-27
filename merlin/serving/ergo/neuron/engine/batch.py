@@ -52,6 +52,12 @@ class SeqRows:
         return self.start + len(self.tokens)
 
 
+def sp_mode(pieces: list[SeqRows]) -> bool:
+    """Whether a prefill launch (at most one piece per DP group) is sequence parallel: some request has pieces in more
+    than one group. The groups' local K / V are then all-gathered and each group writes the rows of its own request."""
+    return len({s.rid for s in pieces}) < len(pieces)
+
+
 @dataclass
 class StepBatch:
     step: int

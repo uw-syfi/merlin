@@ -29,7 +29,7 @@ from dataclasses import dataclass
 
 import torch
 
-from .batch import PAGE_TOKENS as PAGE, WINDOW, SeqRows, StepBatch
+from .batch import PAGE_TOKENS as PAGE, WINDOW, SeqRows, StepBatch, sp_mode
 from .layout import LayoutConfig
 
 
@@ -228,8 +228,7 @@ class ErgoEngine:
             nb = (self.ops.decode_block(R) if hasattr(self.ops, "decode_block") else int(opts.get("block", 1))) \
                 if decode_only else int(opts.get("block_prefill", 1) or 1)
             if not decode_only and nb > 1:  # multi-layer prefill regions only for SP steps
-                pre = [s for s in batch.seqs if s.n > 1]
-                if not (len(pre) > 1 and len({s.rid for s in pre}) == 1):
+                if not sp_mode([s for s in batch.seqs if s.n > 1]):
                     nb = 1
             pair = None
             if nb > 1:  # multi-layer regions, embedding folded into the first and LM head into the last
