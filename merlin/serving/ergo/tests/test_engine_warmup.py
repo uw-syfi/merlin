@@ -66,7 +66,7 @@ def test_v0_shape_key_matches_neuron_ops_begin():
         assert R == bucket(r)
 
 
-def test_run_warmup_cpu_engine():
+def test_run_warmup_cpu_engine(monkeypatch):
     from merlin.serving.ergo.neuron.engine.model import ErgoEngine
     from merlin.serving.ergo.neuron.engine.neuron_ops import Coll, NeuronOps
     from merlin.serving.ergo.neuron.engine.synth import Synth
@@ -76,7 +76,11 @@ def test_run_warmup_cpu_engine():
     ops = NeuronOps(cfg, LAY, 0, Synth(cfg, 0), 40, 24, coll, torch.device("cpu"), log=lambda *a: None)
     eng = ErgoEngine(cfg, LAY, ops, {0: ops}, groups=[0])
     cases, _ = WU.plan(_prof(), ctx=[512, 1024], chunks=[128], decode_buckets=[1])  # (one process: B 1 only)
+    order = []  # the host tier's staging is resident before the probe measures the headroom
+    monkeypatch.setattr(ops, "warm_kvops", lambda: order.append("kvops"))
+    monkeypatch.setattr(WU, "headroom_probe", lambda *a, **k: order.append("probe"))
     rep = WU.run_warmup(eng, cases, 0, 1, 1, 40, 24, precompile=True, log=lambda *a: None)
+    assert order == ["kvops", "probe"]
     assert [x["case"] for x in rep["per_case"]] == [c["label"] for c in cases]
     assert rep["graphs"] == [] and not rep["phase_a_errors"]
     assert all(float(K.abs().sum()) == 0 for K, V in ops.pools.values())  # reset after warm-up
