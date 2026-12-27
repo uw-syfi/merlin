@@ -290,10 +290,12 @@ class _State:
             nisa.memset(self.o, value=0.0)
         self.alpha = None
 
-    def softmax_step(self, s_ps, pos, thr, G, ones_row, ks=None, vs=None, bias=None, pdt=None):
+    def softmax_step(self, s_ps, pos, thr, G, ones_row, ks=None, vs=None, bias=None, pdt=None,
+                     vs_engine=None):
         """s_ps [128, G*H] scores (+ mask pos >= thr) -> P bf16 [128, G, H]; updates m, l; sets alpha.
         FP8 KV: ks / vs [128, G] fp32 per-key dequant scales: scores * ks before the mask; the returned P is P * vs
-        (for P.V; l sums the unscaled P)."""
+        (for P.V; l sums the unscaled P). vs_engine: engine of the P*vs multiply (default GpSimd; the flat kernel
+        passes VectorE, which is faster there since GpSimd is the busier of the two)."""
         nl, nisa, H = self.nl, self.nisa, self.H
         f32, bf16 = nl.float32, nl.bfloat16
         if bias is None:  # mask keys at pos >= thr (else: a precomputed additive mask [128, G], 0 / NEG)
@@ -351,7 +353,7 @@ class _State:
         if vs is not None:
             Pv = nl.ndarray((PAGE, G, H), dtype=bf16, buffer=nl.sbuf)
             nisa.tensor_tensor(dst=Pv, data1=Pb, data2=vs.expand_dim(2).broadcast(2, H), op=nl.multiply,
-                               engine=nisa.engine.gpsimd)
+                               engine=vs_engine or nisa.engine.gpsimd)
             return Pv
         return Pb
 
@@ -893,7 +895,8 @@ def decode_gather_flat_kernel(qR, K, V, pagesI, lensI, rowsI, firstI, storeI, tr
                 nisa.tensor_scalar(dst=bias3[:, :, c * H:(c + 1) * H], data=pos.expand_dim(2).broadcast(2, H),
                                    op0=nl.greater_equal, operand0=thr, op1=nl.multiply, operand1=NEG)
             Pb_ = st.softmax_step(s_ps, pos, None, TOK, ones_row, ks=S["ks"][h] if sc else None,
-                                  vs=S["vs"][h] if sc else None, bias=bias3)
+                                  vs=S["vs"][h] if sc else None, bias=bias3,
+                                  vs_engine=nisa.engine.vector)
             po = nl.ndarray((D, RH), dtype=f32, buffer=nl.psum)
             for t in range(TOK):
                 nisa.nc_matmul(dst=po, stationary=vg[:, t * D:(t + 1) * D], moving=Pb_[:, t, :], accumulate=t > 0)
