@@ -2,6 +2,8 @@
 
     python conform_bench/reduction_bench.py                  # 64 ranks, inside a device job
     python conform_bench/reduction_bench.py --compile-only   # neuronx-cc on every region, no device
+    python conform_bench/reduction_bench.py --cpu --ranks 4 --rounds 2 --n-sync 1 --n-pipe 2   # the whole run on small
+                                        # shapes: gloo, kernels in the NKI simulator, a stub in place of the compiler
 
 Arms, one compiled region each, on layout TP16 x DP4 x EP64 with packed E4M1 experts (synthetic weights, rank-specific
 routing through the real router):
@@ -19,6 +21,7 @@ Exit code 4 when an output is off.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import functools
 import importlib
 import importlib.util
@@ -62,6 +65,42 @@ def _rows("""),
 DGE_KERNEL = ((", dge_mode=nisa.dge_mode.none", ""),)
 
 
+class CpuCompiler:
+    """--cpu: stands in for the compiler. As with the real one a region called inside `precompile()` is only recorded and
+    returns a placeholder (one rank alone must not run its collectives); outside it runs."""
+    def __init__(self):
+        self.scope, self.queued = False, []
+
+    @contextlib.contextmanager
+    def native_precompile(self):
+        self.scope = True
+        try:
+            yield
+        finally:
+            self.scope = False
+
+    def compile(self, fn):
+        import torch
+
+        def region(*a, **k):
+            if self.scope:
+                self.queued.append(getattr(fn, "__name__", "region"))
+                return torch.empty(0)
+            return fn(*a, **k)
+        return region
+
+
+CPU = CpuCompiler()
+
+
+def layout(args):
+    from merlin.serving.ergo.neuron.engine.layout import PRESETS, LayoutConfig
+    if args.ranks == 64:
+        return PRESETS[LAYOUT]
+    n = args.ranks  # (two DP groups)
+    return LayoutConfig(name=f"cpu{n}", replicas=1, attn_tp=n // 2, attn_dp=2, moe_ep=n, dense_tp=n, lm_tp=n, cores=n)
+
+
 VARIANTS = {"moe_prefill_bf16": (OPS / "moe_prefill_nki.py", BF16_KERNEL), "moe_ep_dge": (OPS / "moe_ep_nki.py", DGE_KERNEL),
             "moe_router_dge": (OPS / "moe_router_nki.py", DGE_KERNEL),
             "moe_kl_bf16": (ENGINE / "moe_kl.py", BF16_BODY), "moe_kl_dge": (ENGINE / "moe_kl.py", ())}
@@ -100,7 +139,8 @@ class Bench:
         from merlin.serving.ergo.neuron.engine.neuron_ops import Coll
         from merlin.serving.ergo.neuron.ops import moe_device as MD
         self.torch, self.rank, self.coll, self.lay, self.dev = torch, rank, coll, lay, dev
-        self.H, self.I, self.E = 8192, 4096, 256
+        self.small = args.ranks < 64
+        self.H, self.I, self.E = (2048, 256, 16) if self.small else (8192, 4096, 256)
         self.world, self.tp, self.dp = lay.world, lay.attn_tp, lay.attn_dp
         self.E_L = self.E // self.world
         self.g, _, self.t = lay.attn_coords(rank)
@@ -120,7 +160,7 @@ class Bench:
         old = Bf16Coll.__new__(Bf16Coll)
         old.__dict__.update(coll.__dict__)
         self.colls = {"new": coll, "dge": coll, "bf16": old}
-        self.compile = runtime.compile
+        self.compile = CPU.compile if args.cpu else runtime.compile
         if args.start_only:
             return
         self._weights()
@@ -155,6 +195,10 @@ class Bench:
         self.n.update({k: torch.zeros(H).to(self.dev) for k in ("post_attention_residual", "post_ffn_residual")})
         self.n["router_bias"] = torch.zeros(E).to(self.dev)
 
+    def rows(self, R: int) -> int:
+        """--ranks < 64: fewer prefill rows (the arms keep their names)."""
+        return min(R, 256) if self.small else R
+
     def make_input(self, R: int):
         torch = self.torch
         if R not in self.inputs:
@@ -167,8 +211,13 @@ class Bench:
                 tsel=torch.arange(self.t * Rl, (self.t + 1) * Rl, dtype=torch.long).to(self.dev))
         return self.inputs[R]
 
+    def own(self, lo: int, n: int):
+        """This rank's rows as a tensor: numbers in the region would make a different graph on every rank, 64 compiles."""
+        return self.torch.arange(lo, lo + n, dtype=self.torch.long).to(self.dev)
+
     def arm(self, kind: str, form: str, R: int):
         """The served layer body of `kind` in one compiled region -> a call without arguments."""
+        R = self.rows(R)
         from merlin.serving.ergo.neuron.engine.moe_kl import prefill_capacity_static
         ref = form == "ref"
         i, kl, coll, L, n = self.make_input(R), self.kl["new" if ref else form], self.coll, self.L, self.n
@@ -181,8 +230,8 @@ class Bench:
             ag, rs, tp = p(coll.ag, name="world"), p(coll.rs, name="world"), p(coll.ag, name="attn_tp")
             if ref:
                 Rl = R // self.tp
-                lo = (self.g * self.tp + self.t) * Rl
-                rs = lambda t: self._gather_sum(t).narrow(0, lo, Rl)  # noqa: E731
+                own = self.own((self.g * self.tp + self.t) * Rl, Rl)
+                rs = lambda t: self._gather_sum(t).index_select(0, own)  # noqa: E731
             return lambda: f(i["x"], i["al"], n, L["gate_b"], i["rmask"], L, *self.sh, W=W, tsel=i["tsel"],
                              ag_world=ag, rs_world=rs, ag_tp=tp, **kw)
         dense = kind == "dense"
@@ -190,7 +239,8 @@ class Bench:
             kw["W"] = prefill_capacity_static(self.dp * R, self.E_L, self.lay.moe_ep, 1)[0]
         f = self.compile(kl.moe_prefill_dense_body if dense else kl.moe_decode_kl_body)
         no_gate = self.torch.zeros(1).to(self.dev)  # (the served placeholder: the router is rebuilt from gate_b)
-        red = (lambda t, then: then(self._gather_sum(t).narrow(0, self.g * R, R))) if ref else coll.red
+        own = self.own(self.g * R, R)
+        red = (lambda t, then: then(self._gather_sum(t).index_select(0, own))) if ref else coll.red
         call = lambda: f(i["x"], i["a"], n, no_gate, i["rmask"], L, *self.sh, gath=coll.gath, red=red, **kw)  # noqa: E731
         return self._with_dge(call) if form == "dge" else call
 
@@ -242,15 +292,19 @@ def rel(a, b) -> float:
     return float((a - b).norm() / b.norm())
 
 
-def precompile(rank, thunks, beat) -> None:
+def precompile(rank, thunks, beat, cpu: bool = False) -> None:
     """Rank i compiles region i without running it, all at once (as warm-up's phase A); then every rank finds it cached."""
     import torch
     import torch.distributed as dist
     from libtorch_neuronx_lite.compile.native_backend import native_precompile
+    if cpu:
+        native_precompile, before = CPU.native_precompile, len(CPU.queued)
     beat("precompile")
     if rank < len(thunks):
         with native_precompile():
             thunks[rank]()
+        if cpu and len(CPU.queued) != before + 1:
+            raise RuntimeError(f"rank {rank}'s precompile reached the compiler {len(CPU.queued) - before} times, not once")
     dist.all_reduce(torch.zeros(1))
 
 
@@ -264,7 +318,7 @@ def run_rank(b: Bench, args, log, beat) -> dict:
         every = [torch.empty_like(t) for _ in range(dist.get_world_size())]
         dist.all_gather(every, t)
         return float(max(every))
-    precompile(b.rank, [lambda a=a: b.arm(*a)() for a in ARMS + REFS], beat)
+    precompile(b.rank, [lambda a=a: b.arm(*a)() for a in ARMS + REFS], beat, args.cpu)
     fns = {}
     for a in ARMS + REFS:
         beat(f"first call {arm_name(a)}")
@@ -282,9 +336,9 @@ def run_rank(b: Bench, args, log, beat) -> dict:
             failed.append(f"{arm_name(a)} is off by {checks[arm_name(a)]:.2e}")
     from merlin.serving.ergo.neuron.engine.moe_kl import prefill_self_test
     beat("prefill self-test")
-    selft = worst(prefill_self_test(b.L, b.dev, 4096, tol=math.inf))
-    log(f"SELF-TEST prefill kernel: worst relative error over 64 ranks {selft:.2e}; start-up refuses 5e-4, one BF16 "
-        f"rounding gives 1.7e-3")
+    selft = worst(prefill_self_test(b.L, b.dev, 384 if b.small else 4096, tol=math.inf))
+    log(f"SELF-TEST prefill kernel: worst relative error over 64 ranks {selft:.2e}; on the simulator 1.3e-4, and "
+        f"1.7e-3 with one BF16 rounding")
     ms = {a: [] for a in ARMS}
     for k in range(args.rounds):
         for a in ARMS if k % 2 == 0 else ARMS[::-1]:
@@ -306,7 +360,7 @@ def run(rank, args, coll, lay, dev, log, beat) -> dict:
 
 def regions(args, coll, lay, dev) -> list:
     """(name, thunk -> compiled region call) of everything `run` launches, for --compile-only."""
-    b = Bench(0, args, coll, lay, dev)
+    b = Bench(args.rank, args, coll, lay, dev)
     return [(arm_name(a), functools.partial(b.arm, *a)) for a in ARMS + REFS]
 
 
@@ -330,9 +384,11 @@ def _start(rank: int, port: int, cores: list, args):
                       NEURON_RT_DISABLE_EXECUTION_BARRIER="1")
     os.environ.setdefault("NEURON_RT_EXEC_TIMEOUT", "300")  # (served: 1800; here below --stall-s, to get its message)
     os.environ.setdefault("NEURON_PARALLEL_COMPILE_WORKERS", str(max(2, (os.cpu_count() or 8) // 64)))  # warmup.py's
+    if args.cpu and args.ranks < 64:  # NKI kernels run in its simulator
+        os.environ.update(NEURON_PLATFORM_TARGET_OVERRIDE="trn2", NEURON_LIBTORCH_CPU_MODE="1", NKI_SIMULATOR="1")
     import torch
     import torch.distributed as dist
-    torch.set_num_threads(2)
+    torch.set_num_threads(1 if args.cpu else 2)
     dist.init_process_group("gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=len(cores))
     import libtorch_neuronx_lite  # noqa: F401
     dev = torch.device("neuron:0")  # (with --cpu too: this line failed on the device only, ergo-bringup j6)
@@ -368,9 +424,8 @@ def _child(rank: int, port: int, cores: list, args) -> None:
         import torch.distributed as dist
         entry = importlib.import_module(args.entry)
         os.chdir(tempfile.mkdtemp(prefix=f"red{rank}_"))  # neuronx-cc writes its logs into the working directory
-        from merlin.serving.ergo.neuron.engine.layout import PRESETS
         from merlin.serving.ergo.neuron.engine.neuron_ops import make_coll
-        lay = PRESETS[LAYOUT]
+        lay = layout(args)
         with torch.no_grad():
             res = entry.run(rank, args, make_coll(lay, rank, cpu=args.cpu), lay, dev, log, beat)
         if rank == 0:
@@ -434,13 +489,13 @@ def supervise(ps: list, args) -> int:
 
 
 def compile_only(args) -> int:
-    """Rank 0's graph of every region through neuronx-cc on a host without NeuronCores."""
+    """One rank's graph of every region through neuronx-cc on a host without NeuronCores."""
     os.environ.setdefault("NEURON_PLATFORM_TARGET_OVERRIDE", "trn2")
     import torch
     import torch.distributed as dist
     from torch.testing._internal.distributed.fake_pg import FakeStore
     os.chdir(tempfile.mkdtemp(prefix="red_cc_"))
-    dist.init_process_group("fake", store=FakeStore(), rank=0, world_size=64)
+    dist.init_process_group("fake", store=FakeStore(), rank=args.rank, world_size=64)
     from libtorch_neuronx_lite.compile.lite_compile_only import lite_compile_only
     from libtorch_neuronx_lite.compile.native_backend import native_precompile
     from merlin.serving.ergo.neuron.engine.layout import PRESETS
@@ -452,7 +507,7 @@ def compile_only(args) -> int:
         lay = PRESETS[LAYOUT]
         only = [s for s in args.only.split(",") if s]
         dev = torch.device("neuron:0")
-        for name, make in importlib.import_module(args.entry).regions(args, make_coll(lay, 0), lay, dev):
+        for name, make in importlib.import_module(args.entry).regions(args, make_coll(lay, args.rank), lay, dev):
             if only and name not in only:
                 continue
             t = time.time()
@@ -477,9 +532,10 @@ def main(argv=None, entry: str = "reduction_bench", description: str = "") -> in
     ap.add_argument("--stall-s", type=float, default=420, help="exit when a rank makes no progress for this long")
     ap.add_argument("--out", default=os.environ.get("VIBESYS_ARTIFACTS_DIR", "logs/" + entry))
     ap.add_argument("--compile-only", action="store_true")
-    ap.add_argument("--cpu", action="store_true", help="64 processes over gloo on the CPU, no device")
+    ap.add_argument("--cpu", action="store_true", help="processes over gloo on the CPU, no device")
     ap.add_argument("--start-only", action="store_true", help="load the modules on every rank, then stop")
-    ap.add_argument("--ranks", type=int, default=64, help="fewer: only to test the start of a rank")
+    ap.add_argument("--ranks", type=int, default=64, help="with --cpu: 4 runs everything on small shapes")
+    ap.add_argument("--rank", type=int, default=0, help="--compile-only: whose graphs")
     ap.add_argument("--only", default="", help="--compile-only: comma list of regions")
     args = ap.parse_args(argv)
     args.entry = entry
@@ -497,6 +553,8 @@ def main(argv=None, entry: str = "reduction_bench", description: str = "") -> in
             s.bind(("127.0.0.1", 0))
             return s.getsockname()[1]
     from merlin.serving.ergo.neuron.engine.layout import PRESETS
+    if args.ranks < 64 and not args.cpu:
+        raise SystemExit("--ranks needs --cpu")
     vis = sorted(int(c) for c in os.environ.get("NEURON_RT_VISIBLE_CORES", "").split(",") if c.strip())
     if args.cpu:
         vis = list(range(64))

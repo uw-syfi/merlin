@@ -2,6 +2,8 @@
 
     python conform_bench/drafter_bench.py                  # 64 ranks, inside a device job
     python conform_bench/drafter_bench.py --compile-only   # neuronx-cc on every region, no device
+    python conform_bench/drafter_bench.py --cpu --ranks 4 --rounds 2 --n-sync 1 --n-pipe 2   # the whole run on small
+                                        # shapes (see reduction_bench.py; the windows keep their names)
 
 16 slots per group, 6 drafts, 8 / 16 / 32 verify rows per group (`batch_drafter.spec_body_b`: context write, accept,
 five draft layers, heads). Arms (`_tp`: the draft MLP cut over attn_tp, the rest over the world):
@@ -35,12 +37,13 @@ def name(a) -> str:
 
 
 class Drafter:
-    def __init__(self, rank, coll, lay, dev):
+    def __init__(self, rank, args, coll, lay, dev):
         import torch
         from merlin.serving.ergo.neuron import runtime
-        self.torch, self.coll, self.dev, self.compile = torch, coll, dev, runtime.compile
+        self.torch, self.coll, self.dev, self.compile = torch, coll, dev, RB.CPU.compile if args.cpu else runtime.compile
+        self.small = args.ranks < 64
         self.W, self.tp, self.dp = lay.world, lay.attn_tp, lay.attn_dp
-        self.H, self.D, self.V, self.I = 8192, 128, 262144, 16384
+        self.H, self.D, self.V, self.I = (256, 128, 1024, 512) if self.small else (8192, 128, 262144, 16384)
         self.rank, (self.gr, _, t) = rank, lay.attn_coords(rank)
         H, D, I, V, tp, W = self.H, self.D, self.I, self.V, self.tp, self.W
         b = torch.bfloat16
@@ -71,8 +74,12 @@ class Drafter:
         t = self.torch.randn(*shape, generator=self.g) * (shape[-1] ** -0.5 if s is None else s)
         return t.to(d or self.torch.bfloat16).to(self.dev)
 
+    def window(self, w: int) -> int:
+        return {4096: 256, 32768: 512}[w] if self.small else w
+
     def ring(self, window: int):
         """One ring set at a time: 16 slots of 32,768 tokens are 1.35 GB."""
+        window = self.window(window)
         if window not in self.rings:
             torch, D, T = self.torch, self.D, SLOTS * (window + 128)
             self.rings.clear()
@@ -97,6 +104,7 @@ class Drafter:
         """-> thunk running the region once, returning [B, drafts + accept] (int64)."""
         from merlin.serving.ergo.dspark import batch_drafter as BD
         from merlin.serving.ergo.dspark.drafter import neox_tables
+        nominal, window = window, self.window(window)
         torch, D, dp, W = self.torch, self.D, self.dp, self.W
         B, RS, dev = dp * SLOTS, window + 128, self.dev
         g = torch.Generator().manual_seed(17)  # (the same inputs for every form and on every rank)
@@ -120,7 +128,7 @@ class Drafter:
         fn = self.compile(BD.spec_body_b)
 
         def call():
-            RK, RV, RP = self.ring(window)
+            RK, RV, RP = self.ring(nominal)
             L = self.Lw[axis]
             return fn(*fixed, self.fc, self.hn, [x["k"] for x in L], [x["v"] for x in L], [x["kn"] for x in L], L, self.norm,
                       self.emb, self.vlo, self.out, self.w1, self.w2, RK, RV, RP, **kw)
@@ -128,7 +136,7 @@ class Drafter:
 
 
 def regions(args, coll, lay, dev) -> list:
-    d = Drafter(0, coll, lay, dev)
+    d = Drafter(args.rank, args, coll, lay, dev)
     return [(name(a), lambda a=a: d.arm(*a)) for a in ARMS]
 
 
@@ -137,14 +145,15 @@ def run(rank, args, coll, lay, dev, log, beat) -> dict:
     import torch.distributed as dist
 
     from merlin.serving.ergo.dspark.ring_b import self_test
-    failed, d, selfs = [], Drafter(rank, coll, lay, dev), {}
+    failed, d, selfs = [], Drafter(rank, args, coll, lay, dev), {}
     for w in (4096, 32768):
         beat(f"self-test {w}")
-        T = SLOTS * (w + 128)
+        win = d.window(w)
+        T = SLOTS * (win + 128)
         t = torch.zeros(1, dtype=torch.float64)
         try:
             t[0] = self_test(torch.zeros(1, 128, T, dtype=torch.bfloat16).to(dev),
-                             torch.zeros(T, 1, 128, dtype=torch.bfloat16).to(dev), N, 4, w)
+                             torch.zeros(T, 1, 128, dtype=torch.bfloat16).to(dev), N, 4, win)
         except RuntimeError as e:
             print(f"rank {rank}: {e}", flush=True)
             t[0] = 1e30
@@ -158,7 +167,7 @@ def run(rank, args, coll, lay, dev, log, beat) -> dict:
     def one(a):
         d.ring(a[1])
         d.arm(*a)()
-    RB.precompile(rank, [lambda a=a: one(a) for a in ARMS], beat)
+    RB.precompile(rank, [lambda a=a: one(a) for a in ARMS], beat, args.cpu)
     log("regions compiled")
     fns, toks = {}, {}
     for a in ARMS:
