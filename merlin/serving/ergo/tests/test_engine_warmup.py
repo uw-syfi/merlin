@@ -66,7 +66,7 @@ def test_v0_shape_key_matches_neuron_ops_begin():
         assert R == bucket(r)
 
 
-def test_run_warmup_cpu_engine():
+def test_run_warmup_cpu_engine(monkeypatch):
     from merlin.serving.ergo.neuron.engine.model import ErgoEngine
     from merlin.serving.ergo.neuron.engine.neuron_ops import Coll, NeuronOps
     from merlin.serving.ergo.neuron.engine.synth import Synth
@@ -76,7 +76,11 @@ def test_run_warmup_cpu_engine():
     ops = NeuronOps(cfg, LAY, 0, Synth(cfg, 0), 40, 24, coll, torch.device("cpu"), log=lambda *a: None)
     eng = ErgoEngine(cfg, LAY, ops, {0: ops}, groups=[0])
     cases, _ = WU.plan(_prof(), ctx=[512, 1024], chunks=[128], decode_buckets=[1])  # (one process: B 1 only)
+    order = []  # the host tier's staging is resident before the probe measures the headroom
+    monkeypatch.setattr(ops, "warm_kvops", lambda: order.append("kvops"))
+    monkeypatch.setattr(WU, "headroom_probe", lambda *a, **k: order.append("probe"))
     rep = WU.run_warmup(eng, cases, 0, 1, 1, 40, 24, precompile=True, log=lambda *a: None)
+    assert order == ["kvops", "probe"]
     assert [x["case"] for x in rep["per_case"]] == [c["label"] for c in cases]
     assert rep["graphs"] == [] and not rep["phase_a_errors"]
     assert all(float(K.abs().sum()) == 0 for K, V in ops.pools.values())  # reset after warm-up
@@ -442,12 +446,12 @@ def test_multi_pad_never_changes_single_sequence_launches():
     ("C32E4", 468, 10400),
     ("C32E4S", 2000, 10400),
     ("C32B8", 2000, 10400),
-    ("C32S16", 2000, 9525),
-    ("C32", 2000, 9525),
+    ("C32S16", 2000, 6943),
+    ("C32", 2000, 6943),
 ])
 def test_c32e4_profile_plan_builds_every_batch(name, split, gp):
     """efb0e25 / 420eb02 / 55ed1fc / fbdaee8 + #105: E4M1 profiles (C32E4, C32E4S, C32B8 at 10,400 pages; C32S16 and
-    flipped C32 at 9,525 pages with pg=16) cover every SP step up to min(kv_capacity, max_context) and pass check_page."""
+    flipped C32 at 6,943 pages with pg=16) cover every SP step up to min(kv_capacity, max_context) and pass check_page."""
     from types import SimpleNamespace
 
     from merlin.serving.ergo.neuron.engine.layout import PRESETS
@@ -457,7 +461,7 @@ def test_c32e4_profile_plan_builds_every_batch(name, split, gp):
 
     prof = S.get(name)
     lay = PRESETS[prof.layout]
-    assert prof.global_pages == gp and SHARDS_FOR[lay.name] == "v1-c32-e4m1"
+    assert prof.global_pages == gp and SHARDS_FOR[lay.name] == "v1-c32-e4m1-exact"
     assert "ERGO_MOE_ONE_COPY=1" in prof.env
     sm = StripeMap(lay.attn_dp, prof.global_pages - 1, 2, lay.kv_split_from // 128, lay.kv_split_rep_pages or None)
     assert sm.R == (gp - 1) - split

@@ -1,11 +1,13 @@
 """Offline E4M1 6-bit expert shard packer (`tools/pack_e4m1.py`, upstream 4dfc162/8fbea2a).
 
-Pre-packs every rank's MoE experts in the exact load-time `ep_layer_weights` + `moe_e4m1.e4m1_weight` layout
+Pre-packs every rank's MoE experts in the exact load-time `ep_layer_weights` + `moe_e4m1.pack_rounded` layout
 (RNE on bits [1:0], cap 0x74 = 192.0, every 2048-byte kernel row -> 384 int32 words) so device startup skips
 host packing (~4.5 min/load) and drops canonical FP8 expert bytes:
 
     <out>/shards.json                   source shards.json + {"e4m1": {...}}
     <out>/e4m1/rank{r:02d}.safetensors  L{i}.moek.up / L{i}.moek.down int32 [E_L, n * 384]
+
+A layer with rounded weights is refused at load: `tools/exact_experts.py build` turns the packed dir into an exact one.
 
 Usage:
     python -m merlin.serving.ergo.tools.pack_e4m1 pack \\
@@ -54,7 +56,7 @@ def pack_rank(src: str, out: str, rank: int, layers=None, log=print) -> dict:
     from merlin.serving.ergo.neuron.engine.layout import PRESETS
     from merlin.serving.ergo.neuron.engine.weights import ChunkedShardWeights, rank_weights
     from merlin.serving.ergo.neuron.ops import moe_e4m1 as E
-    assert not E.ENABLED, "run with ERGO_MOE_E4M1_6BIT unset: builds FP8 layout then packs via e4m1_weight"
+    assert not E.ENABLED, "run with ERGO_MOE_E4M1_6BIT unset: builds FP8 layout then packs via pack_rounded"
     lay = PRESETS[LAYOUT]
     cfg, sw, _ = rank_weights(f"shards:{src}", lay, rank)
     e_per = cfg.num_experts // lay.moe_ep
@@ -64,8 +66,8 @@ def pack_rank(src: str, out: str, rank: int, layers=None, log=print) -> dict:
     for i in todo:
         Lk = _layer_tensors(sw, cfg, i, e0, e_per)
         assert Lk["lr"] and Lk["up"].shape[-1] % E.ROW == 0 and Lk["down"].shape[-1] % E.ROW == 0, (i, Lk["up"].shape)
-        up_p, _, nu = E.e4m1_weight(Lk["up"])
-        dn_p, _, nd = E.e4m1_weight(Lk["down"])
+        up_p, nu = E.pack_rounded(Lk["up"])
+        dn_p, nd = E.pack_rounded(Lk["down"])
         tens[f"L{i}.moek.up"], tens[f"L{i}.moek.down"] = up_p.contiguous(), dn_p.contiguous()
         rounded[str(i)] = nu + nd
         del Lk

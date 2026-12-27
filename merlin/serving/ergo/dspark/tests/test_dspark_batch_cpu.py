@@ -89,6 +89,7 @@ def _rank(rank, tp, dp, port, out_path, mode, ref_path, cp=True, local="torch"):
     if not plain:
         pg = prof.dspark_track_per_group or None
         d = BatchDrafter(ops, synth_draft(cfg, window=64), n=N, max_track=4, per_group=pg)
+        assert d.Lw[0]["gate"].shape[0] * lay.world == d.src.cfg["intermediate_size"], d.Lw[0]["gate"].shape
         assert isinstance(d.RK[0], tuple) == (os.environ.get("ERGO_DSPARK_RING8") == "1"), type(d.RK[0])
         ops.dspark = d
         d.log = []  # each rid's own proposals (parity with draft_ref)

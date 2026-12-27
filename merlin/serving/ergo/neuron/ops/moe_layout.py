@@ -11,14 +11,14 @@ import torch
 P = 128
 
 
-def up_s2t(up_scale: torch.Tensor, nprog: int = 2) -> torch.Tensor:
+def up_s2t(up_scale: torch.Tensor, nprog: int = 2, h_scale: torch.Tensor | None = None) -> torch.Tensor:
     """[E, I] -> [E, nprog*128*IBh] (IBh = ceil(Ih/128), Ih = I/nprog): element (p, q, ib) = up_scale[p*Ih + ib*128
-    + q] ** 2, 0 past Ih (fp32; exact: powers of two)."""
+    + q] ** 2 (times h_scale [E, I]), 0 past Ih (fp32; exact: powers of two)."""
     E, I = up_scale.shape
     Ih = I // nprog
     IBh = -(-Ih // P)
     s = torch.zeros(E, nprog, IBh * P)
-    s[:, :, :Ih] = (up_scale.float() ** 2).view(E, nprog, Ih)
+    s[:, :, :Ih] = (up_scale.float() ** 2 * (1.0 if h_scale is None else h_scale)).view(E, nprog, Ih)
     return s.view(E, nprog, IBh, P).transpose(2, 3).reshape(E, nprog * P * IBh).contiguous()
 
 

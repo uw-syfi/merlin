@@ -237,14 +237,15 @@ def _rank_setup(rank: int, cores: list, port: int, prof, layout: LayoutConfig):
 
 
 SHARDS_FOR = {
-    "v1cp-c32": "v1-c32",
-    "v1cpsg-c32": "v1-c32",
-    "v1cpsg-c32-t": "v1-c32",
-    "v1cpsg8-c32": "v1-c32",
-    "v1cpsg8-c32-e4m1": "v1-c32-e4m1",
-    "v1cpsg8-c32-e4m1-s2000": "v1-c32-e4m1",
-    "v1cpsg8-c32-g64k": "v1-c32",
-    "v1cpsg8-c32-t": "v1-c32",
+    "v1-c32": "v1-c32-exact",
+    "v1cp-c32": "v1-c32-exact",
+    "v1cpsg-c32": "v1-c32-exact",
+    "v1cpsg-c32-t": "v1-c32-exact",
+    "v1cpsg8-c32": "v1-c32-exact",
+    "v1cpsg8-c32-e4m1": "v1-c32-e4m1-exact",
+    "v1cpsg8-c32-e4m1-s2000": "v1-c32-e4m1-exact",
+    "v1cpsg8-c32-g64k": "v1-c32-exact",
+    "v1cpsg8-c32-t": "v1-c32-exact",
 }
 
 

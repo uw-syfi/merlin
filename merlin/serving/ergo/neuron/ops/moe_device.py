@@ -56,21 +56,25 @@ def ep_layer_weights(
 ) -> dict:
     """Canonical per-layer arrays -> this rank's kernel-layout tensors (CPU; move with .to(device)).
 
-    When `e4m1_packed=(up_p, down_p, n_rounded)` is provided (pre-packed E4M1 int32 copies from
-    `tools/pack_e4m1.py`), `up` and `down` may be None and shapes are taken from the scales.
+    When `e4m1_packed=(up_p, down_p, n_rounded, h_scale)` is provided (pre-packed E4M1 int32 copies from
+    `tools/pack_e4m1.py`), `up` and `down` may be None and shapes are taken from the scales. `h_scale` [E_L, I] (or
+    None): power-of-two factors of the intermediate channels (`tools/exact_experts.py`), applied with up_scale ** 2.
+    Rounded copies are refused: the served weights are the checkpoint's.
     """
     if e4m1_packed is not None:
         idx = torch.as_tensor(local_experts, dtype=torch.long)
         us, dsc = up_scale[idx], down_scale[idx]
         (E_L, I), H = us.shape, dsc.shape[1]
-        up_p, dn_p, _ = e4m1_packed
+        up_p, dn_p, n_rounded, h_scale = e4m1_packed
+        if n_rounded:
+            raise ValueError(f"E4M1 shards hold {n_rounded} rounded weights: build exact ones (tools/exact_experts.py)")
         n = I * H // moe_e4m1.ROW * moe_e4m1.PWPR
         assert up_p.dtype == dn_p.dtype == torch.int32 and tuple(up_p.shape) == tuple(dn_p.shape) == (E_L, n), (
             up_p.dtype, tuple(up_p.shape), tuple(dn_p.shape), (E_L, n),
         )
         assert I // 2 == moe_e4m1.ROW and H % moe_e4m1.ROW == 0, ("E4M1 requires long-run Ih == 2048", I, H)
         lr = True
-        ka = dict(up=up_p.contiguous(), up_s2t=moe_layout.up_s2t(us, 2), down=dn_p.contiguous())
+        ka = dict(up=up_p.contiguous(), up_s2t=moe_layout.up_s2t(us, 2, h_scale), down=dn_p.contiguous())
     else:
         u, us, d, dsc = moe_layout.ep_shard(up, up_scale, down, down_scale, local_experts)
         lr = u.shape[2] // 2 >= 1024  # whole experts: long-run DMA layouts
@@ -90,9 +94,8 @@ def ep_layer_weights(
     if e4m1_packed is not None:
         out["e4m1"], out["e4m1_rounded"] = True, int(e4m1_packed[2])
     elif moe_e4m1.ENABLED and lr and us.shape[1] // 2 == moe_e4m1.ROW:
-        out["up"], _, nu = moe_e4m1.e4m1_weight(out["up"])
-        out["down"], _, nd = moe_e4m1.e4m1_weight(out["down"])
-        out["e4m1"], out["e4m1_rounded"] = True, nu + nd
+        out["up"], out["down"] = moe_e4m1.e4m1_weight(out["up"]), moe_e4m1.e4m1_weight(out["down"])
+        out["e4m1"], out["e4m1_rounded"] = True, 0
     return out
 
 

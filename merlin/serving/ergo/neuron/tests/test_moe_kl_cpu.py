@@ -153,7 +153,7 @@ def _run(tmp_path, tag, opts, tp=2, dp=2):
 
 @pytest.mark.parametrize("block,bp", [(1, 1), (2, 2)])
 def test_nki_prefill_one_copy_matches_torch(tmp_path, block, bp):
-    """moe_prefill=nki2 (dense combine, bf16 planes + bf16 reduction, det tables) matches torch MoE."""
+    """moe_prefill=nki2 (dense combine, fp32 planes + fp32 reduction, det tables) matches torch MoE."""
     ref = _run(tmp_path, "torch", (("block", block),))
     got = _run(tmp_path, "nki", (("block", block), ("block_prefill", bp), ("moe_prefill", "nki2")))
     assert [k for k, _, _ in got] == [k for k, _, _ in ref] and any(k != "decode" for k, _, _ in ref)

@@ -13,6 +13,9 @@ the engine / drafter / verify half is dspark's (interface agreed 2026-12-05):
 - StepBatch.spec = {rid: {"n": n, "drafts": [...], "g": owner group}} for verify blocks, {rid: {"n": n, "drafts": None,
   "g": owner group}} for tracked
   requests' other rows (plain decode, prefill) - the drafter writes their context too.
+- The scheduler owns the drafter slots: a tracked request takes its group's lowest free slot at admission, frees it at release,
+  and every spec entry carries it as "slot". The drafter never learns that a request ended; when it chose slots itself, a lone
+  request's slot was the number of requests before it, and its proposals round differently per slot on the device (j5).
 - The engine returns SpecOut(tokens, drafts) per tracked request: the target argmax of each sampled piece and the next
   proposal (from the accepted anchor). complete() accepts k = accept_len(drafts, tokens) per request, emits
   tokens[:k + 1] cut at EOS / length, and sets pos += k + 1; rejected positions' KV is overwritten by the next step.
@@ -26,14 +29,16 @@ import os
 
 from merlin.serving.ergo.neuron.engine.batch import PAGE_TOKENS as PAGE, RING_PAGES, SeqRows, StepBatch, window_first_page
 
-from .scheduler import Scheduler
+from merlin.serving.ergo.dspark.accept import AcceptPlan
+
+from .scheduler import Scheduler, _NeedPages
 
 
 def draft_window() -> int:
-    """The batched drafter's ring window (ERGO_DSPARK_WINDOW, default 4096). Early prefill rows ending
+    """The batched drafter's ring window (ERGO_DSPARK_WINDOW, default 32768: as the drafter ships). Early prefill rows ending
     before `L - window - PAGE` fall outside every future draft window and skip target-layer captures."""
     try:
-        return max(0, int(os.environ.get("ERGO_DSPARK_WINDOW", "4096") or 0))
+        return max(0, int(os.environ.get("ERGO_DSPARK_WINDOW", "32768") or 0))
     except ValueError:
         return 0
 
@@ -47,6 +52,7 @@ class BatchSpecScheduler(Scheduler):
         self.drafts: dict[int, list] = {}  # rid -> the engine's latest proposal
         self.tracked: set[int] = set()
         self.stats.update(spec_steps=0, spec_tokens=0, spec_accepted=0, spec_blocks=0)
+        self.accept = AcceptPlan()
         # dspark_adaptive / ERGO_DSPARK_ADAPTIVE=1 (8ba765c, verified j1046): split each group's verify rows between
         # long (n=dspark_n) and short (n=ADAPT_SHORT) blocks by row budget; rank full-accept rids first.
         self.adaptive = bool(getattr(prof, "dspark_adaptive", False)) or os.environ.get("ERGO_DSPARK_ADAPTIVE", "0") == "1"
@@ -56,6 +62,7 @@ class BatchSpecScheduler(Scheduler):
         self.alloc_time = (bool(getattr(prof, "dspark_alloc_time", False))
                            or os.environ.get("ERGO_DSPARK_ALLOC_TIME", "0") == "1")
         self.lastk: dict[int, tuple] = {}  # rid -> (n, k) of its last verify block
+        self.slots: dict[int, int] = {}  # tracked rid -> its drafter slot (global id), from admission to release
 
     @property
     def n(self) -> int:
@@ -67,11 +74,17 @@ class BatchSpecScheduler(Scheduler):
         if per > 0:  # DP-local drafter slots: cap per group (each group holds its own rings)
             if sum(1 for q in self.tracked if q in self.reqs and self.reqs[q].group == g) < per:
                 self.tracked.add(r.rid)
+                self._take_slot(r.rid, range(g * per, (g + 1) * per))
         elif len(self.tracked) < int(self.prof.dspark_max_track):
             self.tracked.add(r.rid)
+            self._take_slot(r.rid, range(int(self.prof.dspark_max_track)))
         return res
 
+    def _take_slot(self, rid: int, pool) -> None:
+        self.slots[rid] = min(set(pool) - set(self.slots.values()))
+
     def _release(self, r) -> None:
+        self.slots.pop(r.rid, None)
         self.full.pop(r.rid, None)
         self.lastk.pop(r.rid, None)
         self.tracked.discard(r.rid)
@@ -111,10 +124,11 @@ class BatchSpecScheduler(Scheduler):
                 r = self.reqs[s.rid]
                 d = self.drafts.get(r.rid) or []
                 if (r.rid in self.tracked and len(d) >= n and rows[s.group] + n <= budget
-                        and r.max_tokens - len(r.out) - 1 >= n and self.prof.max_context - (r.L + len(r.out)) - 1 >= n):
+                        and r.max_tokens - len(r.out) - 1 >= n and self.prof.max_context - (r.L + len(r.out)) - 1 >= n
+                        and self._has_pages(r, s, n)):
                     rows[s.group] += n
                     seqs.extend(self._verify_rows(r, s, d[:n]))
-                    spec[r.rid] = {"n": n, "drafts": list(d[:n]), "g": r.group}
+                    spec[r.rid] = {"n": n, "drafts": list(d[:n]), "g": r.group, **self.accept.entry(n)}
                     self.stats["spec_blocks"] += 1
                 else:
                     seqs.append(s)
@@ -137,6 +151,9 @@ class BatchSpecScheduler(Scheduler):
                 spec[s.rid] = {"n": n, "drafts": None, "g": self.reqs[s.rid].group}
         if skipped:
             self.stats["spec_ctx_skips"] = self.stats.get("spec_ctx_skips", 0) + len(skipped)
+        for rid, info in spec.items():
+            if rid in self.slots:
+                info["slot"] = self.slots[rid]
         b.spec = spec
         return b
 
@@ -155,7 +172,7 @@ class BatchSpecScheduler(Scheduler):
                 r = self.reqs[s.rid]
                 d = self.drafts.get(r.rid) or []
                 room = min(r.max_tokens - len(r.out) - 1, self.prof.max_context - (r.L + len(r.out)) - 1)
-                if r.rid in self.tracked and len(d) >= S and room >= S:
+                if r.rid in self.tracked and len(d) >= S and room >= S and self._has_pages(r, s, min(n, room)):
                     elig.append((self._rank(r.rid), r.last_dec, s, r, d, room))
                 else:
                     out.append(s)
@@ -172,7 +189,7 @@ class BatchSpecScheduler(Scheduler):
                 k = n if (m > 0 and len(d) >= n and room >= n) else S
                 m -= k == n
                 out.extend(self._verify_rows(r, s, d[:k]))
-                spec[r.rid] = {"n": k, "drafts": list(d[:k]), "g": r.group}
+                spec[r.rid] = {"n": k, "drafts": list(d[:k]), "g": r.group, **self.accept.entry(k)}
                 self.stats["spec_blocks"] += 1
                 key = "spec_blocks_long" if k == n else "spec_blocks_short"
                 self.stats[key] = self.stats.get(key, 0) + 1
@@ -203,7 +220,7 @@ class BatchSpecScheduler(Scheduler):
             r = self.reqs[s.rid]
             d = self.drafts.get(r.rid) or []
             room = min(r.max_tokens - len(r.out) - 1, self.prof.max_context - (r.L + len(r.out)) - 1)
-            if r.rid in self.tracked and len(d) >= S and room >= S:
+            if r.rid in self.tracked and len(d) >= S and room >= S and self._has_pages(r, s, min(n, room)):
                 e3, e6 = self._expect(r.rid)
                 cand.append([s, r, d, room, 0, e3, e6])
             else:
@@ -229,7 +246,7 @@ class BatchSpecScheduler(Scheduler):
                 out.append(s)
                 continue
             out.extend(self._verify_rows(r, s, d[:k]))
-            spec[r.rid] = {"n": k, "drafts": list(d[:k]), "g": r.group}
+            spec[r.rid] = {"n": k, "drafts": list(d[:k]), "g": r.group, **self.accept.entry(k)}
             self.stats["spec_blocks"] += 1
             key = "spec_blocks_long" if k == n else "spec_blocks_short"
             self.stats[key] = self.stats.get(key, 0) + 1
@@ -240,6 +257,16 @@ class BatchSpecScheduler(Scheduler):
         """Long-block priority: 0 = last block accepted in full, 1 = no block yet, 2 = partial/zero accept."""
         f = self.full.get(rid)
         return 1 if f is None else (0 if f else 2)
+
+    def _has_pages(self, r, s: SeqRows, n: int) -> bool:
+        """Allocate the global pages of a block of n drafts; False when the pool is full. The request then decodes one
+        plain row, and Scheduler.schedule preempts when that row needs a page. (Admission reserves the pages, but a
+        request can hold more than it reserved: KVGroup.insert pins cached copies of pages that it computed again.)"""
+        try:
+            self._alloc_g(r, (s.start + n) // PAGE)
+        except _NeedPages:
+            return False
+        return True
 
     def _verify_rows(self, r, s: SeqRows, drafts: list) -> list[SeqRows]:
         """The request's decode row (anchor at r.pos) widened into a verify block of len(drafts) + 1 rows."""
@@ -266,7 +293,7 @@ class BatchSpecScheduler(Scheduler):
         spec = batch.spec or {}
         if not spec:
             return super().complete(batch, tokens)
-        from merlin.serving.ergo.dspark.accept import SpecOut, accept_len
+        from merlin.serving.ergo.dspark.accept import SpecOut, accept_len, committed
         verify = {rid for rid, info in spec.items() if info.get("drafts") is not None}
         toks = {}
         for rid, res in tokens.items():
@@ -281,16 +308,18 @@ class BatchSpecScheduler(Scheduler):
         emitted = super().complete(StepBatch(batch.step, batch.kind, rest, batch.ops), toks) if rest else []
         for rid in sorted(verify):
             r = self.reqs.get(rid)
+            res = tokens.get(rid)
+            if r is None or r.finish is not None or not isinstance(res, SpecOut):
+                self.accept.drop(spec[rid], len(spec[rid]["drafts"]))
             if r is None:
                 continue
-            res = tokens.get(rid)
             if r.finish is None and isinstance(res, SpecOut):
-                k = accept_len(spec[rid]["drafts"], res.tokens)
+                k = accept_len(spec[rid]["drafts"], res.tokens, spec[rid].get("accept"))
                 self.full[rid] = k == len(spec[rid]["drafts"])
                 self.lastk[rid] = (len(spec[rid]["drafts"]), k)
                 self.stats["spec_accepted"] += k
                 got = []
-                for tok in res.tokens[:k + 1]:
+                for tok in committed(spec[rid]["drafts"], res.tokens, k):
                     r.out.append(int(tok))
                     self.stats["decode_tokens"] += 1
                     self.stats["spec_tokens"] += 1
@@ -305,6 +334,7 @@ class BatchSpecScheduler(Scheduler):
                         self.stats["finished"] += 1
                         break
                 r.pos += len(got)
+                self.accept.count(len(spec[rid]["drafts"]), k, len(got))
                 emitted.extend(got)
                 keep_from = (r.pos - 1) // PAGE - (RING_PAGES - 1)
                 kv = self.kv[r.group]

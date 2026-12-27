@@ -544,17 +544,15 @@ KV_BATCH_PAGES = (4, 16, 64, 256)
 KV_BATCH_BYTES = int(float(os.environ.get("ERGO_KV_BATCH_MB", "32")) * 2**20)
 KV_SLAB = os.environ.get("ERGO_KV_SLAB", "0") == "1"
 KV_SLAB_CHUNK_BYTES = 64 * 2**20
-# Issue 80 / 104 (opt-in, ERGO_KV_SLAB_RUNS=1): HostArena put / get copy each run of consecutive slots (in one chunk,
-# in batch order) with one slice copy_ per part instead of an index_select (a temporary) + index_copy_ per chunk.
-# The same bytes land in the same places. CPU, C32 FP8 global page shape (16 layers, 4 parts, 528 KiB), 4 threads:
-# 62 pages 9.5 -> 0.7 ms (consecutive slots) / 2.4 ms (LIFO or random slots), 16 pages 2.3 -> 0.2 / 0.6 ms.
-KV_SLAB_RUNS = os.environ.get("ERGO_KV_SLAB_RUNS", "0") == "1"
 
 
 class HostArena:
     """ERGO_KV_SLAB: one pool kind's host tier on one rank. Per part a list of chunks [L, CH * PAGE, ...] (contiguous
     pageable host tensors), a slot per host id, and per page bucket a reused contiguous staging slab [L, nb * PAGE, ...].
-    FP8 parts move through uint8 views on the host (byte copies; torch has no CPU fp8 index ops)."""
+    FP8 parts move through uint8 views on the host (byte copies; torch has no CPU fp8 index ops).
+    put / get copy each run of consecutive slots (in one chunk, in batch order) with one slice copy_ per part (issues
+    80 / 104); the free slots are a min-heap (smallest first), so a batch's slots come out ascending and mostly
+    consecutive and the runs stay long after spill / fill churn."""
 
     def __init__(self, per_page: list, buckets):
         self.per_page = per_page
@@ -562,13 +560,9 @@ class HostArena:
         self.CH = max(1, KV_SLAB_CHUNK_BYTES // max(1, page_bytes))
         self.chunks: list = []
         self.slot: dict = {}
-        self.free: list = []
+        self.free: list = []  # (a heap)
         self.next = 0
         self.hold: list | None = None  # slots released inside an open window (begin_window), freed at end_window
-        # ERGO_KV_SLAB_RUNS, read once here (the one switch alloc / put / get use): the free slots as a min-heap
-        # (smallest first), so a batch's slots come out ascending and mostly consecutive, and put / get copy them as
-        # runs (else LIFO, the last freed slot first, and index_select / index_copy_ per chunk)
-        self.runs = KV_SLAB_RUNS
         self.stage: dict = {}
         for nb in buckets:
             self.staging(nb)
@@ -587,26 +581,21 @@ class HostArena:
         self.hold = []
 
     def end_window(self) -> None:
-        if self.runs:
-            for s_ in self.hold or ():
-                heapq.heappush(self.free, s_)
-        else:
-            self.free.extend(self.hold or ())
+        for s_ in self.hold or ():
+            heapq.heappush(self.free, s_)
         self.hold = None
 
     def _drop(self, s_: int) -> None:
         if self.hold is not None:
             self.hold.append(s_)
-        elif self.runs:
-            heapq.heappush(self.free, s_)
         else:
-            self.free.append(s_)
+            heapq.heappush(self.free, s_)
 
     def alloc(self, hid) -> int:
         old = self.slot.pop(hid, None)
         if old is not None:
             self._drop(old)
-        s_ = (heapq.heappop(self.free) if self.runs else self.free.pop()) if self.free else self.next
+        s_ = heapq.heappop(self.free) if self.free else self.next
         if s_ == self.next:
             self.next += 1
         while s_ // self.CH >= len(self.chunks):
@@ -624,19 +613,7 @@ class HostArena:
 
     def clear(self) -> None:
         self.slot.clear()
-        self.free = list(range(self.next)) if self.runs else list(range(self.next))[::-1]  # (ascending: a heap)
-
-    def _groups(self, slots):
-        """{chunk: (batch row index [k * PAGE], chunk row index [k * PAGE])} in batch order."""
-        out: dict = {}
-        ar = torch.arange(PAGE)
-        for j, s_ in enumerate(slots):
-            c, o = divmod(s_, self.CH)
-            out.setdefault(c, ([], []))
-            out[c][0].append(j)
-            out[c][1].append(o)
-        return {c: ((torch.tensor(b)[:, None] * PAGE + ar).reshape(-1), (torch.tensor(r)[:, None] * PAGE + ar).reshape(-1))
-                for c, (b, r) in out.items()}
+        self.free = list(range(self.next))  # (ascending: a heap)
 
     def _runs(self, slots):
         """[(chunk, page offset in it, batch page index, pages)]: maximal runs of consecutive slots in one chunk."""
@@ -650,24 +627,14 @@ class HostArena:
         return out
 
     def put(self, slots, stg) -> None:
-        if self.runs:
-            for c, o, j, k in self._runs(slots):
-                for jp, st in enumerate(stg):
-                    self._u8(self.chunks[c][jp])[:, o * PAGE:(o + k) * PAGE].copy_(self._u8(st)[:, j * PAGE:(j + k) * PAGE])
-            return
-        for c, (bi, ri) in self._groups(slots).items():
+        for c, o, j, k in self._runs(slots):
             for jp, st in enumerate(stg):
-                self._u8(self.chunks[c][jp]).index_copy_(1, ri, self._u8(st).index_select(1, bi))
+                self._u8(self.chunks[c][jp])[:, o * PAGE:(o + k) * PAGE].copy_(self._u8(st)[:, j * PAGE:(j + k) * PAGE])
 
     def get(self, slots, stg) -> None:
-        if self.runs:
-            for c, o, j, k in self._runs(slots):
-                for jp, st in enumerate(stg):
-                    self._u8(st)[:, j * PAGE:(j + k) * PAGE].copy_(self._u8(self.chunks[c][jp])[:, o * PAGE:(o + k) * PAGE])
-            return
-        for c, (bi, ri) in self._groups(slots).items():
+        for c, o, j, k in self._runs(slots):
             for jp, st in enumerate(stg):
-                self._u8(st).index_copy_(1, bi, self._u8(self.chunks[c][jp]).index_select(1, ri))
+                self._u8(st)[:, j * PAGE:(j + k) * PAGE].copy_(self._u8(self.chunks[c][jp])[:, o * PAGE:(o + k) * PAGE])
 
     def read(self, hid):
         """(tests / debug) Host copy of one host id as per-layer, per-part [PAGE, ...]."""
@@ -823,6 +790,10 @@ class NeuronOps:
         if getattr(self, "_nki_L_load", None):  # ERGO_MOE_ONE_COPY: torch MoE reads the kernel copy (moe_kl.py)
             self._free_torch_experts = True
             self._nki_moe_init()
+            Lk = next(iter(self._nki_L_load.values()))
+            if str(device) != "cpu" and Lk.get("lr") and self.e_per <= 16:
+                from .moe_kl import prefill_self_test
+                log(f"prefill MoE kernel self-test ok (rel {prefill_self_test(Lk, device, layout.attn_dp * 1024):.1e})")
         # KV pools: [pages * 128, kvh, D] per layer; the last page is scratch (never allocated by the scheduler)
         self.gp, self.lp = global_pages, local_pages
         self.pools = {}
@@ -1898,13 +1869,15 @@ class NeuronOps:
 
     def _sp_slots(self, ln, kth, Tq: int, scratch: int) -> None:
         """Local layers of an SP launch: write slots [dp*Tq] (gathered row g*Tq + i = piece of group g, row i) in this
-        group's pool (its piece's lpages cover the whole step's window)."""
-        mine = next(sq for sq in kth if sq.group == self.g)
+        group's pool (its piece's lpages cover the whole step's window). A group without a piece (the warm-up's mixed
+        'pre_dec' cases; the scheduler gives every group one) has no ring of this request: every row goes to scratch."""
+        mine = next((sq for sq in kth if sq.group == self.g), None)
         sw = torch.full((self.dp * Tq,), scratch, dtype=torch.long)
-        pages = torch.tensor(mine.lpages)
-        for sq in kth:
-            pos = torch.arange(sq.start, sq.end)
-            sw[sq.group * Tq:sq.group * Tq + sq.n] = pages[pos // PAGE - mine.lbase] * PAGE + pos % PAGE
+        if mine is not None:
+            pages = torch.tensor(mine.lpages)
+            for sq in kth:
+                pos = torch.arange(sq.start, sq.end)
+                sw[sq.group * Tq:sq.group * Tq + sq.n] = pages[pos // PAGE - mine.lbase] * PAGE + pos % PAGE
         ix = ln["idx"]["local"]
         ix[5] = sw
         ln["sp"] = True
@@ -2218,8 +2191,15 @@ class Coll:
         dist.all_to_all_single(o, t, group=g)
         return o
 
+    @staticmethod
+    def _fp32(t):
+        """Sums run in fp32: a collective accumulates in its input's dtype (bf16 values are widened by the caller)."""
+        if t.is_floating_point() and t.dtype != torch.float32:
+            raise TypeError(f"reduction input must be fp32, got {t.dtype}")
+
     def rs(self, t, name):
         import torch.distributed._functional_collectives as fc
+        self._fp32(t)
         g = self.groups[name]
         if g is None:
             return t
@@ -2243,19 +2223,21 @@ class Coll:
         sel = (getattr(self, "gsel", None) or {}).get(n)
         return t.index_select(0, sel) if sel is not None else t.narrow(0, self.g * n, n)
 
-    def red(self, t):
+    def red(self, t, then=lambda rows: rows):
+        """`then`: a row-wise function of the reduced rows, applied before the all-gather."""
         if self.dp == 1:
-            return self.ar(t, "world")
+            return then(self.ar(t, "world"))
         if t.shape[0] % self.world:  # small decode row buckets (dp * R < world): all-reduce, keep this group's rows
             n = t.shape[0] // self.dp
             sel = (getattr(self, "gsel", None) or {}).get(n)
             if sel is not None:
-                return self.ar(t, "world").index_select(0, sel)
-            return self.ar(t, "world").narrow(0, self.g * n, n)
-        return self.ag(self.rs(t, "world"), "attn_tp")
+                return then(self.ar(t, "world").index_select(0, sel))
+            return then(self.ar(t, "world").narrow(0, self.g * n, n))
+        return self.ag(then(self.rs(t, "world")), "attn_tp")
 
     def ar(self, t, name):
         import torch.distributed._functional_collectives as fc
+        self._fp32(t)
         g = self.groups[name]
         if g is not None and self.sync:
             return self._sync_ar(t, g)

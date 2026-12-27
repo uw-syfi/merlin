@@ -4,8 +4,11 @@ Experts live once in NKI kernel layout (`moe_device.ep_layer_weights`):
   - Decode (`R <= DECODE_MAX_ROWS`, `moe_decode=nki`): fused NKI router+tables + `moe_ep_decode`
     (ctile=2, wide epilogue, or one-pass multi-tile epilogue for batched C32 verify).
   - Prefill (`R > 16`, `moe_prefill=nki2`): NKI router + deterministic device work tables +
-    `moe_ep_prefill` (bf16 planes + bf16 world reduction).
+    `moe_ep_prefill` (fp32 planes).
   - CPU / torch fallback (`ffn_moe_kl_body`): reconstructs canonical views from the same tensors.
+
+Every sum of expert outputs takes bf16 inputs and accumulates in fp32: the per-token planes, the sum of the two
+planes, and the world reduction of [routed | shared]. SemiAnalysis's Ergo precision policy asks for exactly that.
 """
 
 from __future__ import annotations
@@ -20,9 +23,6 @@ from merlin.serving.ergo.neuron.ops import moe_e4m1 as _E4
 TABLE_NAMES = ("item_e", "item_src", "item_dst_tok", "n_iter", "row_tok", "row_w", "row_slot")
 DECODE_CTILE = 2
 DECODE_MAX_ROWS = int(os.environ.get("ERGO_MOE_DECODE_MAX_ROWS", "16"))
-# Decode MoE [routed | shared] world reduction in bf16 (half the bytes; verified j815 layer rel 1.4-1.9e-3,
-# j884 C32 v4 fr A 0 / B 1 / C 13, verify step p50 108 -> 99 ms, mean 117.5 -> 110.6 ms). Enabled in C32 profile.
-DECODE_RED_BF16 = os.environ.get("ERGO_MOE_DEC_RED_BF16", "0") == "1"
 
 
 def _no():
@@ -43,16 +43,18 @@ def kl_experts(Lk, H: int):
     return (ups, us, ML.down_canonical(Lk["down"], H, bool(Lk.get("lr"))), Lk["ds"], Lk["nw"])
 
 
-def _combine(routed, x1, h, n, sh_up_T, sh_down, *, red, eps, bf16: bool = False):
-    """Reduce [routed partial | shared expert] over world and add shared RMSNorm."""
-    NO = _no()
-    Hd = routed.shape[1]
-    sh = torch.relu((h @ sh_up_T.T).float()).square().to(NO.MM) @ sh_down
-    if bf16:
-        both = red(torch.cat([routed.to(torch.bfloat16), sh], dim=-1)).float()
-    else:
-        both = red(torch.cat([routed.float(), sh.float()], dim=-1))
-    return both[:, :Hd] + NO._rms(both[:, Hd:], n["shared_norm"], eps)
+def _shared(h, sh_up_T, sh_down):
+    """This rank's bf16 partial of the shared expert, [T, H]."""
+    return torch.relu((h @ sh_up_T.T).float()).square().to(_no().MM) @ sh_down
+
+
+def _rows(n, eps):
+    """Reduced [routed | shared] rows [r, 2 * H] -> routed + rmsnorm(shared) [r, H]. Row-wise, so it runs on the rows a
+    rank holds after the reduce-scatter and the all-gather behind it carries half the bytes."""
+    def then(both):
+        Hd = both.shape[1] // 2
+        return both[:, :Hd] + _no()._rms(both[:, Hd:], n["shared_norm"], eps)
+    return then
 
 
 def gate_full(gate, L):
@@ -122,7 +124,7 @@ def moe_decode_kl_body(x, a, n, gate, rmask, L, sh_up_T, sh_down, *, top_k: int,
         ids = torch.where(rm.view(-1, 1) > 0, ids, torch.full_like(ids, -1))
         w8 = w8 * rm.view(-1, 1)
         routed = MD.moe_decode_ep(h, w8, ids, L, tables="torch", ctile=DECODE_CTILE if MD.DECODE_1PASS else 1)[:T].float()
-    f = _combine(routed, x, h, n, sh_up_T, sh_down, red=red, eps=eps, bf16=DECODE_RED_BF16)
+    f = red(torch.cat([routed.float(), _shared(h, sh_up_T, sh_down).float()], dim=-1), _rows(n, eps))
     return NO._gate(NO._rms(f, n["post_ffn_norm"], eps), x, n["post_ffn_residual"])
 
 
@@ -138,7 +140,7 @@ def prefill_capacity_static(T: int, E_L: int, world: int, n_own: int, K: int = 8
 
 def moe_prefill_dense_body(x, a, n, gate, rmask, L, sh_up_T, sh_down, *, top_k: int, scaling: float, W: int, gath,
                            red, rm_all=None):
-    """One-region NKI prefill MoE with deterministic device tables, bf16 planes, and bf16 world reduction."""
+    """One-region NKI prefill MoE with deterministic device tables, fp32 planes, and fp32 world reduction."""
     from merlin.serving.ergo.neuron.ops import moe
     from merlin.serving.ergo.neuron.ops import moe_device as MD
     NO = _no()
@@ -154,7 +156,7 @@ def moe_prefill_dense_body(x, a, n, gate, rmask, L, sh_up_T, sh_down, *, top_k: 
         x1, h, w8, ids = NO.moe_pre_body(
             x, a, n, None, None, gate_full(gate, L), rmask, kernel_router=False, top_k=top_k, scaling=scaling, gath=gath
         )
-    T, Hd = h.shape
+    T = h.shape[0]
     E_L = L["local"].shape[0]
     if E_L <= 16:
         lrep = (
@@ -169,15 +171,12 @@ def moe_prefill_dense_body(x, a, n, gate, rmask, L, sh_up_T, sh_down, *, top_k: 
     else:
         t = moe.prefill_tables_det_balanced(ids, w8, L["local"], W)
         ie, isrc, ni, sw = t["item_e"], t["item_src"], t["n_items"], t["slot_w"]
-    planes = MD._kern("ep_prefill")[2](
+    both = MD._kern("ep_prefill")[2](
         h, L["up"], L["up_s2t"], L["down"], L["ds"], L["nw"], ie, isrc, ni,
-        dn_qb=bool(L.get("lr")), slot_w=sw, planes_bf16=True, x_exact=True, fepi=True, pipe=True, **_E4.kw(L),
+        dn_qb=bool(L.get("lr")), slot_w=sw, x_exact=True, fepi=True, pipe=True, shared=_shared(h, sh_up_T, sh_down),
+        **_E4.kw(L),
     )
-    pv = planes.view(-1, T + 1, Hd)
-    # Sum the two bf16 planes directly in bf16 (avoiding a [T, H] fp32 routed tensor before bf16 world reduction;
-    # device-verified bitwise at R=64/256/1024/2048, j665 SP layer 11.10 -> 10.84 ms).
-    routed = pv[0, :T] + pv[1, :T]
-    f = _combine(routed, x1, h, n, sh_up_T, sh_down, red=red, eps=eps, bf16=True)
+    f = red(both, _rows(n, eps))
     return NO._gate(NO._rms(f, n["post_ffn_norm"], eps), x1, n["post_ffn_residual"])
 
 
@@ -239,10 +238,54 @@ def kl_block_args(ops, layers, ws) -> dict:
     return dict(moe_fn=block_moe_kl, moe_kw=kw)
 
 
+def prefill_self_test(L, dev, T: int, tol: float = 1e-2) -> float:
+    """Start-up check of the folded prefill kernel on this rank's device with one served layer's weights: T random rows
+    against the decode kernel (128 rows at a time: the first, middle and last tile) for the routed half, and bitwise
+    against its input for the shared half. The first tile routes to local experts only. Raises on a mismatch."""
+    from merlin.serving.ergo.neuron.ops import moe_device as MD
+    H, E_L, E = L["ds"].shape[1], L["local"].shape[0], L["bias_r"].shape[1]
+    g = torch.Generator().manual_seed(29)
+    x, sh = (torch.randn(T, H, generator=g).to(torch.bfloat16) for _ in range(2))
+    ids = torch.rand(T, E, generator=g).topk(8, dim=1).indices
+    lo = L["local"].cpu()
+    ids[:128, :min(8, E_L)] = lo[:8]
+    for k in range(min(8, E_L), 8):  # (a row's routes stay distinct)
+        ids[:128, k] = (int(lo[-1]) + 1 + k) % E
+    w = (torch.rand(T, 8, generator=g) + 0.2).to(torch.bfloat16).float()
+    W, _ = prefill_capacity_static(T, E_L, 1, 1)
+
+    def fold(x, ids, w, sh):
+        ie, isrc, ni, sw = MD._kern("prefill_tables")[2](ids, w, L["local_rep"], W=W, balance=True)
+        return MD._kern("ep_prefill")[2](
+            x, L["up"], L["up_s2t"], L["down"], L["ds"], L["nw"], ie, isrc, ni, dn_qb=bool(L.get("lr")), slot_w=sw,
+            x_exact=True, fepi=True, pipe=True, shared=sh, **_E4.kw(L))
+
+    def ref(x, ids, w):
+        return MD.moe_decode_ep(x, w, ids, L)
+    if str(dev) != "cpu":
+        from merlin.serving.ergo.neuron.runtime import compile as fn_compile
+        fold, ref = fn_compile(fold), fn_compile(ref)
+    ids = ids.to(torch.int32)
+    got = fold(x.to(dev), ids.to(dev), w.to(dev), sh.to(dev)).cpu()
+    if not torch.equal(got[:, H:], sh.float()):
+        raise RuntimeError(f"prefill MoE self-test failed: shared half differs in "
+                           f"{int((got[:, H:] != sh.float()).any(1).sum())} of {T} rows")
+    worst = 0.0
+    for r in sorted({0, T // 256 * 128, T - 128}):
+        s = slice(r, r + 128)
+        want = ref(x[s].contiguous().to(dev), ids[s].contiguous().to(dev), w[s].contiguous().to(dev)).cpu()[:128].float()
+        err = float((got[s, :H] - want).norm() / want.norm())
+        if not err < tol:
+            raise RuntimeError(f"prefill MoE self-test failed: rows {r}..{r + 127} of {T}: relative error {err:.3e} (limit "
+                               f"{tol}); got {got[r, :4].tolist()}, want {want[0, :4].tolist()}")
+        worst = max(worst, err)
+    return worst
+
+
 def moe_prefill_dense_rows_body(x, a_loc, n, gate, rmask, L, sh_up_T, sh_down, *, top_k: int, scaling: float, W: int,
                                 tsel, rm_all, ag_world, rs_world, ag_tp):
-    """SP prefill MoE on each rank's local rows (`pre_rowcoll`: o_proj RS16 + world BF16 AG64 + RS64 + boundary AG16;
-    verified j1018 8.53 vs 11.45 ms/SP layer, MoE-bitwise to `moe_prefill_dense_body`).
+    """SP prefill MoE on each rank's local rows (`pre_rowcoll`: o_proj RS16 + world BF16 AG64 + FP32 RS64 + boundary
+    AG16; j1018, with a BF16 RS64: 8.53 vs 11.45 ms/SP layer; MoE-bitwise to `moe_prefill_dense_body`).
 
     x [R, H]: full layer input; a_loc [R / tp, H]: this rank's block of o_proj after RS16 over attn_tp;
     tsel [R / tp]: block row indices into x/rmask; rm_all [dp * R, 1]: group-major row mask across all DP groups.
@@ -258,7 +301,7 @@ def moe_prefill_dense_rows_body(x, a_loc, n, gate, rmask, L, sh_up_T, sh_down, *
     a_loc = torch.where(rm_loc.view(-1, 1) > 0, a_loc, torch.zeros_like(a_loc))
     x1 = NO._gate(NO._rms(a_loc, n["post_attention_norm"], eps), xl, n["post_attention_residual"])
     hl = NO._rms(x1, n["ffn_norm"], eps).to(MM)
-    Rl, Hd = hl.shape
+    Rl = hl.shape[0]
     w8l, idsl = MD._kern("router_rows")[2](hl, L["gate_b"], L["bias_r"])
     # Gather routing first (consumed by work tables before the rows all-gather is issued).
     rg = ag_world(torch.cat([idsl.float(), w8l.float(), hl.new_zeros(Rl, 16, dtype=torch.float32)], dim=1))
@@ -280,13 +323,12 @@ def moe_prefill_dense_rows_body(x, a_loc, n, gate, rmask, L, sh_up_T, sh_down, *
         t = moe.prefill_tables_det_balanced(ids, w8, L["local"], W)
         ie, isrc, ni, sw = t["item_e"], t["item_src"], t["n_items"], t["slot_w"]
     h = ag_world(hl)
-    planes = MD._kern("ep_prefill")[2](
+    both = MD._kern("ep_prefill")[2](
         h, L["up"], L["up_s2t"], L["down"], L["ds"], L["nw"], ie, isrc, ni,
-        dn_qb=bool(L.get("lr")), slot_w=sw, planes_bf16=True, x_exact=True, fepi=True, pipe=True, **_E4.kw(L),
+        dn_qb=bool(L.get("lr")), slot_w=sw, x_exact=True, fepi=True, pipe=True, shared=_shared(h, sh_up_T, sh_down),
+        **_E4.kw(L),
     )
-    pv = planes.view(-1, T + 1, Hd)
-    routed = pv[0, :T] + pv[1, :T]
-    f = _combine(routed, x1, h, n, sh_up_T, sh_down, red=rs_world, eps=eps, bf16=True)
+    f = _rows(n, eps)(rs_world(both))
     y = NO._gate(NO._rms(f, n["post_ffn_norm"], eps), x1, n["post_ffn_residual"])
     return ag_tp(y)
 

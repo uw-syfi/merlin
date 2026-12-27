@@ -54,7 +54,7 @@ def category(path: str) -> str:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--layout", default="v1cpsg-c32")
-    ap.add_argument("--weights", default="shards:/scratch/models/ergo/shards-v1-c32")
+    ap.add_argument("--weights", default="shards:/scratch/models/ergo/shards-v1-c32-exact")
     ap.add_argument("--global-pages", type=int, default=2050)
     ap.add_argument("--local-pages", type=int, default=128)
     ap.add_argument("--rank", type=int, default=0)

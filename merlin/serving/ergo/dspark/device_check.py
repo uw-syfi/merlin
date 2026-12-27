@@ -6,7 +6,7 @@ pieces are consecutive rows of its own DP group, and the block=1 decode regions 
 any piece reads (the write-then-read the 8-rank CPU test proves on CPU). The drafter's own drafts are replaced, so its
 zero captures for the layers a truncated engine lacks do not matter. Each rank runs the same scheduler (lock step).
 
-    ERGO_WEIGHTS=shards:/scratch/models/ergo/shards-v1-c32:4 python -m merlin.serving.ergo.dspark.device_check --out DIR \\
+    ERGO_WEIGHTS=shards:/scratch/models/ergo/shards-v1-c32-exact:4 python -m merlin.serving.ergo.dspark.device_check --out DIR \\
         [--profile C32] [--overrides "dspark_batch_rows=32"]
 
 Writes DIR/device_check.json (rank 0) after each mode: stats, and equal / first divergence per request vs plain.

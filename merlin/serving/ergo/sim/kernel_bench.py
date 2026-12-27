@@ -170,6 +170,7 @@ def _bench_moe_prefill(backend: str, skew: str, tiny: bool, iters: int, seed: in
         device_ms = 0.0  # CPU reference timing is not Trainium device_ms.
         _ = time.perf_counter() - t0
     elif backend in ("sim", "birsim"):
+        import numpy as np
         import nki
         from merlin.serving.ergo.neuron.ops.moe_prefill_nki import moe_ep_prefill
 
@@ -185,7 +186,6 @@ def _bench_moe_prefill(backend: str, skew: str, tiny: bool, iters: int, seed: in
             item_src=tb["item_src"].numpy(),
             n_items=tb["n_items"].numpy(),
             slot_w=tb["slot_w"].numpy(),
-            planes_bf16=True,
             x_exact=True,
         )
         if backend == "sim":
@@ -194,7 +194,7 @@ def _bench_moe_prefill(backend: str, skew: str, tiny: bool, iters: int, seed: in
             from .birsim import birsim_run
 
             out = birsim_run(moe_ep_prefill, 2, kw)
-        got = from_bf(out).float().view(2, T + 1, H)[:, :T].sum(0)
+        got = torch.from_numpy(np.asarray(out).astype(np.float32)).view(2, T + 1, H)[:, :T].sum(0)
         diff = (got - ref).abs()
         max_abs = float(diff.max())
         rel_l2 = float(diff.norm() / (ref.norm() + 1e-12))
@@ -215,7 +215,7 @@ def _bench_moe_prefill(backend: str, skew: str, tiny: bool, iters: int, seed: in
             tb["item_src"].to(dev),
             tb["n_items"].to(dev),
         )
-        kw_d = dict(slot_w=tb["slot_w"].to(dev), planes_bf16=True, x_exact=True)
+        kw_d = dict(slot_w=tb["slot_w"].to(dev), x_exact=True)
         out_d = fn(*args_d, **kw_d)
         got = out_d.cpu().float().view(2, T + 1, H)[:, :T].sum(0)
         diff = (got - ref).abs()

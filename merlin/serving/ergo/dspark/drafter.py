@@ -36,7 +36,7 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 
-from .accept import SpecOut, accept_len
+from .accept import FORCE, SpecOut, accept_len, device_drafts
 
 
 def _bucket(n):
@@ -229,7 +229,7 @@ def _unpack(ip, fp, *, CH: int, dp: int, S: int, N: int, D: int, V: int = 1, pre
         sel = lambda t: t.view(V, -1).index_select(0, kv).view(-1)  # noqa: E731
         slots, newpos, qall, ccos, csin, qcos_all, qsin_all = (sel(t) for t in (slots, newpos, qall, ccos, csin,
                                                                                 qcos_all, qsin_all))
-        dr_in = prev[0:nd]
+        dr_in = torch.where(dr_in < 0, dr_in, prev[0:nd])  # (host codes: forced acceptance, accept.py)
     return (rows, slots, newpos, prow, dr_in, qall.view(S, N), ccos.view(CH, D), csin.view(CH, D),
             qcos_all.view(S, N, D), qsin_all.view(S, N, D))
 
@@ -262,7 +262,7 @@ def prop_layers(ip, fp, pair, Lw, emb, vlo, w1, RK, RV, RP, prev=None, *, CH: in
     if mode == 2:
         alive = torch.ones(1, dtype=torch.long, device=ip.device)
         for i in range(S - 1):
-            alive = alive * (dr_in[i:i + 1] == g[i:i + 1]).long()
+            alive = alive * ((dr_in[i:i + 1] == g[i:i + 1]).long() + (dr_in[i:i + 1] == FORCE).long())
             k = k + alive
     anchor = g.index_select(0, k)                                                # [1]
     qpos = qall.index_select(0, k).view(N)
@@ -380,7 +380,8 @@ def spec_body(caps, ip, fp, pair, fc_s, hn_w, kp, vp, kn, Lw, norm_w, emb, vlo, 
 # ------------------------------------------------------------------------------------------------ the rank's drafter
 class Drafter:
     def __init__(self, ops, src, n: int = 3, ring: int | None = None, window: int | None = None, w1_rep: bool = False,
-                 kt: int | None = None):
+                 kt: int | None = None, mlp_shard: tuple[int, int] | None = None):
+        """mlp_shard: (index, count) of this rank's cut of the draft layers' MLP; None = its attn_tp cut."""
         from merlin.serving.ergo.neuron.engine import neuron_ops as NO
         self.ops, self.src, self.n = ops, src, int(n)
         c = src.cfg
@@ -404,7 +405,10 @@ class Drafter:
         k0 = (a * self.Hkv // tp) if tp > self.Hkv else a * self.kvh
         D, H = self.D, self.H
         I = c["intermediate_size"]
-        Is, Hs = I // tp, H // tp
+        Hs = H // tp
+        mi, mc = mlp_shard or (a, tp)
+        assert I % mc == 0, (I, mc)
+        Is = I // mc
         mm = NO.MM
         self.mm = mm
         dev = ops.dev
@@ -422,9 +426,9 @@ class Drafter:
                  "oT": to(g(p + "self_attn.o_proj.weight", None, None, a * self.tq * D, (a + 1) * self.tq * D).T
                           .contiguous()),
                  "qn": tof(g(p + "self_attn.q_norm.weight")), "kn": tof(g(p + "self_attn.k_norm.weight")),
-                 "gate": to(g(p + "mlp.gate_proj.weight", a * Is, (a + 1) * Is)),
-                 "up": to(g(p + "mlp.up_proj.weight", a * Is, (a + 1) * Is)),
-                 "dT": to(g(p + "mlp.down_proj.weight", None, None, a * Is, (a + 1) * Is).T.contiguous())}
+                 "gate": to(g(p + "mlp.gate_proj.weight", mi * Is, (mi + 1) * Is)),
+                 "up": to(g(p + "mlp.up_proj.weight", mi * Is, (mi + 1) * Is)),
+                 "dT": to(g(p + "mlp.down_proj.weight", None, None, mi * Is, (mi + 1) * Is).T.contiguous())}
             self.Lw.append(W)
             kp.append(W["k"])
             vp.append(W["v"])
@@ -603,7 +607,7 @@ class Drafter:
                 if mode == 2:
                     S = len(pieces)
                     prow = torch.tensor([where[(rid, s_.group)] for s_ in pieces], dtype=torch.long)
-                    drafts = torch.tensor((list(info["drafts"])[:S - 1] if not ahead else [0] * (S - 1)) or [0],
+                    drafts = torch.tensor(device_drafts(info, S - 1, [0] * (S - 1) if ahead else info["drafts"]) or [0],
                                           dtype=torch.long)  # (ahead: the previous step's, on device)
                     p0 = pieces[0].start
                     qpos = torch.stack([torch.stack([torch.arange(p0 + v + k + 1, p0 + v + k + 1 + N)
@@ -724,7 +728,7 @@ class Drafter:
                 pr = pair.cpu().view(self.ops.layout.world, -1, 2)
                 tokens = [int(pr[int(pr[:, r, 0].argmax()), r, 1]) for r in ex["prow"]]  # (host tie rule)
             vd = info["drafts"] if not ahead else self.__dict__.get("_prev_drafts", [])
-            k = accept_len(list(vd)[:S - 1], tokens)
+            k = accept_len(list(vd)[:S - 1], tokens, info.get("accept"))
             self.stats["verify"] += 1
             self.stats["accepted"] += k
             kh = self.stats.setdefault("k_hist", {})

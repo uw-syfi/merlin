@@ -283,7 +283,7 @@ class ShardWeights:
         return self.w[L + "up_scale"][j], self.w[L + "down_scale"][j]
 
     def expert_e4m1(self, layer: int):
-        """Pre-packed E4M1 experts of `layer`: (up_p, down_p, n_rounded) int32, or None without a packed dir."""
+        """Pre-packed E4M1 experts of `layer`: `e4m1_layer`, or None without a packed dir."""
         return e4m1_layer(self.e4m1, self.rank, layer) if self.e4m1 else None
 
     def expert(self, layer: int, e: int) -> tuple:
@@ -358,13 +358,16 @@ class ChunkedShardWeights:
 
 
 def e4m1_layer(e4m1_dir: str, rank: int, layer: int):
-    """(up_p, down_p, n_rounded) of one layer from `<e4m1_dir>/rank{rank:02d}.safetensors` (`tools/pack_e4m1.py`)."""
+    """(up_p, down_p, n_rounded, h_scale or None) of one layer from `<e4m1_dir>/rank{rank:02d}.safetensors`
+    (`tools/pack_e4m1.py`, `tools/exact_experts.py`)."""
     import json
     from safetensors import safe_open
 
     with safe_open(os.path.join(e4m1_dir, f"rank{rank:02d}.safetensors"), "pt") as f:
         n = json.loads(f.metadata()["rounded"]).get(str(layer), 0)
-        return f.get_tensor(f"L{layer}.moek.up"), f.get_tensor(f"L{layer}.moek.down"), int(n)
+        hs = f"L{layer}.moek.h_scale"
+        return (f.get_tensor(f"L{layer}.moek.up"), f.get_tensor(f"L{layer}.moek.down"), int(n),
+                f.get_tensor(hs) if hs in f.keys() else None)
 
 
 def tensor_digest(t: torch.Tensor) -> str:

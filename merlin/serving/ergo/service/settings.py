@@ -10,6 +10,7 @@ import os
 from dataclasses import asdict, dataclass, replace
 
 from merlin.serving.ergo.config import EOS_IDS
+from merlin.serving.ergo.service import hbm
 
 MODEL_ID = "Amazon-FMR/Ergo"
 MAX_CONTEXT = 1048576  # max_position_embeddings
@@ -102,7 +103,7 @@ PROFILES: dict[str, Profile] = {
                           dspark_batch_env="ERGO_DECODE_ROWS=8,16,64,256,1024;ERGO_MOE_DECODE_1PASS=1;"
                                            "ERGO_MOE_DECODE_MAX_ROWS=16;ERGO_CP_SHARED_S=4"),
     # Throughput profile (concurrency 32, Profile v4 verified j884): FP8 global KV with 256k gated split,
-    # host KV tier, NKI decode/prefill MoE with bf16 decode reduction, batched CP prefill (cp_prefill_flat=2,
+    # host KV tier, NKI decode/prefill MoE, batched CP prefill (cp_prefill_flat=2,
     # FLAT_PAGES=64), warm-up transitions + past-gate warm-up, local_attn=torch (j803: fused breaks batched verify),
     # and batched DSPARK speculative decoding (dspark_n=3, dspark_batch=1, BF16 draft rings, 3600 pages).
     # Plain decode is one override away: ERGO_PROFILE_OVERRIDES=dspark_n=0 (3900 pages, base scheduler).
@@ -115,7 +116,7 @@ PROFILES: dict[str, Profile] = {
                    engine_options="block=1;cp_fixed_pages=2048;moe_decode=nki;moe_prefill=nki2;"
                                   "block_prefill=1;local_attn=torch;cp_prefill_flat=2",
                    env="ERGO_MOE_ONE_COPY=1;ERGO_DECODE_ROWS=8,64,256,1024;ERGO_CP_FLAT_PAGES=64;"
-                       "ERGO_WARMUP_TRANSITIONS=1;ERGO_WARMUP_PAST_GATE=1;ERGO_MOE_DEC_RED_BF16=1",
+                       "ERGO_WARMUP_TRANSITIONS=1;ERGO_WARMUP_PAST_GATE=1",
                    dspark_batch_env="ERGO_DECODE_ROWS=8,16,32,64,256,1024;ERGO_MOE_DECODE_1PASS=1;"
                                     "ERGO_MOE_DECODE_MAX_ROWS=32;ERGO_CP_SHARED_S=4",
                    dspark_batch_global_pages=3600,
@@ -124,10 +125,11 @@ PROFILES: dict[str, Profile] = {
                    min_kv_context=720000),
     # Latency profile (concurrency 1): BF16 CP4 global KV, 16-layer decode blocks, fused local attention,
     # step pipelining, and pipelined DSPARK speculative decoding (n=3, 32k window).
-    # global_pages=1870 (verified j1013/j1017): drops band-2 peak HBM 23.558 -> 23.382 GiB (under 23.44 bar)
-    # with decode |delta| <= 0.63 ms and KV span 956,928 tokens (frontend caps max_tokens at the span).
+    # global_pages: what fits under the HBM bar at the serving peak (hbm.py; 1,870 pages were measured at 23.382 GiB in
+    # j1013 / j1017, before fp32 prefill planes). The frontend caps max_tokens at the KV span.
     "C1": Profile("C1", runner="neuron", layout="v1cp-c32", bench_concurrency=1, max_context=1048576,
-                  global_pages=1870, local_pages=64, host_pages=4096, max_seqs=2, prefill_chunk=1024,
+                  global_pages=hbm.fit_global_pages("C1", "bf16", 64, 1, 32768), local_pages=64, host_pages=4096,
+                  max_seqs=2, prefill_chunk=1024,
                   max_decode_rows=1, sp_prefill=True, dspark_n=3,
                   engine_options="block=16;cp_fixed_pages=2048;moe_decode=nki;moe_prefill=nki2;"
                                  "block_prefill=1;local_attn=fused",
@@ -149,18 +151,12 @@ PROFILES["C32B8"] = replace(
 )
 # C32S16 (3fbd8a1 + #105): 16 sequence slots/group + 256 local pages + 16 DP-local drafter slots/group
 # (dspark_track_per_group=16 >= max_seqs so 0% of active sequences fall back to untracked plain decode; j1048 had
-# 8.3% untracked rows at pg=10). Strictly HBM-neutral vs C32B8 (10,400p @ pg=10):
-# - +128 local pages * 3 MiB/rank = 0.375 GiB -> 745 FP8 global pages (LOCAL_PAGE_COST_IN_GLOBAL)
-# - +6 DP-local draft rings * 10.8 MiB/rank = 64.9 MiB -> 130 FP8 global pages (TRACK_EXTRA_PAGE_COST)
-# -> 9,525 global pages/rank (still -173 MiB/rank lighter on draft rings than global 32 slots).
-LOCAL_PAGE_COST_IN_GLOBAL = 745
-TRACK_EXTRA_PAGE_COST = 130
+# 8.3% untracked rows at pg=10). The global pages are what fits under the HBM bar at the serving peak (hbm.py).
+C32_LOCAL_PAGES, C32_TRACKS, C32_DRAFT_WINDOW = 256, 16, 32768
+C32_GLOBAL_PAGES = hbm.fit_global_pages("C32", "fp8", C32_LOCAL_PAGES, C32_TRACKS, C32_DRAFT_WINDOW)
 PROFILES["C32S16"] = replace(
-    PROFILES["C32B8"], name="C32S16", max_seqs=16, local_pages=256, dspark_track_per_group=16,
-    global_pages=PROFILES["C32B8"].global_pages - LOCAL_PAGE_COST_IN_GLOBAL - TRACK_EXTRA_PAGE_COST,
-    dspark_batch_global_pages=(
-        PROFILES["C32B8"].dspark_batch_global_pages - LOCAL_PAGE_COST_IN_GLOBAL - TRACK_EXTRA_PAGE_COST
-    ),
+    PROFILES["C32B8"], name="C32S16", max_seqs=16, local_pages=C32_LOCAL_PAGES, dspark_track_per_group=C32_TRACKS,
+    global_pages=C32_GLOBAL_PAGES, dspark_batch_global_pages=C32_GLOBAL_PAGES,
 )
 
 
@@ -178,7 +174,7 @@ def _env_set(env: str, **kv) -> str:
 
 
 # Default C32 = j1046 verified s16mixk (upstream fbdaee8) + #105 DP-local tracking fix: C32S16 (16 slots/group,
-# 256 local pages, 16 DP-local drafter slots/group, 9,525 global pages) + ERGO_KV_SLAB=1 (windowed v3 on main, PR #98)
+# 256 local pages, 16 DP-local drafter slots/group) + ERGO_KV_SLAB=1 (windowed v3 on main, PR #98)
 # + THP_MEM_ALLOC_ENABLE=1 + dspark_adaptive (n=3/n=6 mix) + ERGO_CP_SHARED_S=7 + ERGO_CP_FLAT_BANKS=2 +
 # local_attn=nkiv. Verified j1046 (fr A=0/B=2/C=22, needles PASS, 159 warmed graphs, 0 on-demand, 192 NKIV ACTIVE /
 # 0 FALLBACK, slab self-check PASS, band-2 hour est. 23.027 GiB vs 23.44 bar); 1-hour AgentX anchor j1048 scored

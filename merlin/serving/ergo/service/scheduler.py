@@ -97,6 +97,8 @@ def max_span_pages(smap) -> int:
 
 
 class Scheduler:
+    accept = None  # the speculative schedulers' AcceptPlan
+
     def __init__(self, prof: Profile, groups: int, global_pages: int | None = None, local_pages: int | None = None,
                  host_pages: int | None = None, max_seqs: int | None = None, cp: int = 1,
                  split_from: int | None = None, split_rep: int | None = None, clock=time.monotonic):
@@ -568,7 +570,10 @@ class Scheduler:
             if n >= r.max_tokens or r.L + n >= self.prof.max_context:
                 continue  # `inflight` gives its last token
             r.last_dec = self.step_no + 1
-            seqs.append(self._rows(r, s.end, s.end + 1, True, feed=True))
+            try:
+                seqs.append(self._rows(r, s.end, s.end + 1, True, feed=True))
+            except (_NeedPages, OutOfPages):
+                return None  # drain: `schedule` preempts
         if not seqs:
             return None
         self.step_no += 1
@@ -684,6 +689,7 @@ class Scheduler:
         oldest = max((self._clock() - r.t_add for r in self.waiting), default=0.0)
         return dict(step=self.step_no, waiting=len(self.waiting), running=[len(x) for x in self.running],
                     admit_wait=aw, oldest_waiting_s=round(oldest, 3),
+                    **(dict(spec=self.accept.state()) if self.accept is not None else {}),
                     stats=dict(self.stats), kv=[dict(kv.stats, free_g=kv.free_g(), cached_pages=len(kv.nodes),
                                                      host_entries=len(kv.host), host_used=kv.host_used)
                                                 for kv in self.kv])

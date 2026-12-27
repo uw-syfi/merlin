@@ -73,7 +73,7 @@ def test_after_step_accepts_each_block_at_its_length():
     g = {1: [50 + t for t in range(N + 1)], 2: [60, 61, 62, 63, 63, 63, 63], 3: [77] * (N + 1)}
     kk = {1: 2, 2: 3, 3: 0}
     out = torch.tensor([[40 + rid] * N + [kk[rid]] + g[rid] for rid in rids], dtype=torch.long)
-    res = d.after_step(None, batch, 7, {3: 77}, h=("batch", out, (None, None, 3, rids, pieces, None)), pair=None)
+    res = d.after_step(None, batch, 7, {3: 77}, h=("batch", out, (None, None, 3, list(enumerate(rids)), pieces, None)), pair=None)
     assert isinstance(res[2], SpecOut) and res[2].tokens == [60, 61, 62, 63] and res[2].drafts == [42] * N
     assert res[1].tokens == [50 + t for t in range(N + 1)] and res[3].tokens == [77]
     st = d.stats
