@@ -395,6 +395,20 @@ class BatchDrafter(Drafter):
             self.used[rid] = self._now
         return s
 
+    def _seat(self, spec: dict, present) -> None:
+        """Slots the scheduler assigned (spec[rid]["slot"]): the rid moves there; the slot's earlier rid is released, which
+        clears the stored positions, so none of its entries can pass the ring mask. Entries without "slot": _slot chooses."""
+        for rid, info in spec.items():
+            s = info.get("slot") if rid in present and isinstance(info, dict) else None
+            if s is None or self.slot_of.get(rid) == s:
+                continue
+            for old in [r for r, q in self.slot_of.items() if q == s or r == rid]:
+                self.release(old)
+            free = self.free_g[s // self.pg] if self.pg else self.free
+            if s in free:
+                free.remove(s)
+            self.slot_of[rid] = s
+
     def _check_warm_b(self, batch, R: int) -> None:
         """Log LOUDLY (once per part) a batched step whose drafter region (row bucket R) the warm-up did not compile;
         the target's graphs are the plain decode / prefill graphs (NeuronOps._check_warm reports those)."""
@@ -426,6 +440,7 @@ class BatchDrafter(Drafter):
             for rid, info in batch.spec.items():
                 if isinstance(info, dict) and info.get("g") is not None:
                     own[rid] = int(info["g"])
+        self._seat(batch.spec, present)
         tracked = {rid for rid in batch.spec if rid in present and self._slot(rid, present, own.get(rid)) is not None}
         rows_g = {g: [] for g in range(dp)}
         mx = {}

@@ -13,6 +13,9 @@ the engine / drafter / verify half is dspark's (interface agreed 2026-12-05):
 - StepBatch.spec = {rid: {"n": n, "drafts": [...], "g": owner group}} for verify blocks, {rid: {"n": n, "drafts": None,
   "g": owner group}} for tracked
   requests' other rows (plain decode, prefill) - the drafter writes their context too.
+- The scheduler owns the drafter slots: a tracked request takes its group's lowest free slot at admission, frees it at release,
+  and every spec entry carries it as "slot". The drafter never learns that a request ended; when it chose slots itself, a lone
+  request's slot was the number of requests before it, and its proposals round differently per slot on the device (j5).
 - The engine returns SpecOut(tokens, drafts) per tracked request: the target argmax of each sampled piece and the next
   proposal (from the accepted anchor). complete() accepts k = accept_len(drafts, tokens) per request, emits
   tokens[:k + 1] cut at EOS / length, and sets pos += k + 1; rejected positions' KV is overwritten by the next step.
@@ -59,6 +62,7 @@ class BatchSpecScheduler(Scheduler):
         self.alloc_time = (bool(getattr(prof, "dspark_alloc_time", False))
                            or os.environ.get("ERGO_DSPARK_ALLOC_TIME", "0") == "1")
         self.lastk: dict[int, tuple] = {}  # rid -> (n, k) of its last verify block
+        self.slots: dict[int, int] = {}  # tracked rid -> its drafter slot (global id), from admission to release
 
     @property
     def n(self) -> int:
@@ -70,11 +74,17 @@ class BatchSpecScheduler(Scheduler):
         if per > 0:  # DP-local drafter slots: cap per group (each group holds its own rings)
             if sum(1 for q in self.tracked if q in self.reqs and self.reqs[q].group == g) < per:
                 self.tracked.add(r.rid)
+                self._take_slot(r.rid, range(g * per, (g + 1) * per))
         elif len(self.tracked) < int(self.prof.dspark_max_track):
             self.tracked.add(r.rid)
+            self._take_slot(r.rid, range(int(self.prof.dspark_max_track)))
         return res
 
+    def _take_slot(self, rid: int, pool) -> None:
+        self.slots[rid] = min(set(pool) - set(self.slots.values()))
+
     def _release(self, r) -> None:
+        self.slots.pop(r.rid, None)
         self.full.pop(r.rid, None)
         self.lastk.pop(r.rid, None)
         self.tracked.discard(r.rid)
@@ -140,6 +150,9 @@ class BatchSpecScheduler(Scheduler):
                 spec[s.rid] = {"n": n, "drafts": None, "g": self.reqs[s.rid].group}
         if skipped:
             self.stats["spec_ctx_skips"] = self.stats.get("spec_ctx_skips", 0) + len(skipped)
+        for rid, info in spec.items():
+            if rid in self.slots:
+                info["slot"] = self.slots[rid]
         b.spec = spec
         return b
 
