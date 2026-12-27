@@ -576,5 +576,21 @@ def test_dp_local_prop_layers_matches_global():
     torch.testing.assert_close(x_dp, x_ref, atol=1e-6, rtol=1e-6)
 
 
-
-
+def test_out_of_pages_for_a_block_decodes_a_plain_row():
+    """The second prompt leaves the cached first one after 13 of 16 pages, where no window is cached: it is computed
+    again and the cached copies stay pinned, so the page its first verify block needs is not there. It decodes a plain
+    row instead, is preempted when that row needs the page, and goes on with the same tokens."""
+    from merlin.serving.ergo.dspark.stub import SpecStubRunner
+    from merlin.serving.ergo.dspark.stub import expected as want
+    rng = random.Random(7)
+    a = [rng.randrange(1000, 60000) for _ in range(2046)]
+    b = a[:13 * PAGE] + [rng.randrange(1000, 60000) for _ in range(2046 - 13 * PAGE)]
+    prof = replace(S.PROFILES["STUB"], global_pages=8, local_pages=48, host_pages=0, max_seqs=2, prefill_chunk=512,
+                   max_context=16384, sp_prefill=True, dspark_n=3, dspark_batch=1, dspark_track_per_group=2)
+    sched = make_scheduler(prof, 4, 8, 48, max_seqs=2, cp=4)
+    runner = SpecStubRunner(4, 8, 48, 2, n=3)
+    for rid, p in enumerate((a, b)):
+        sched.add(rid, p, 40, ignore_eos=True)
+        outs, _ = run(sched, runner)
+        assert outs[rid] == want(p, 40, stop_on_eos=False)
+    assert sched.stats["preempted"] == 1 and sched.stats["spec_blocks"] > 10

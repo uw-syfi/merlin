@@ -31,7 +31,7 @@ from merlin.serving.ergo.neuron.engine.batch import PAGE_TOKENS as PAGE, RING_PA
 
 from merlin.serving.ergo.dspark.accept import AcceptPlan
 
-from .scheduler import Scheduler
+from .scheduler import Scheduler, _NeedPages
 
 
 def draft_window() -> int:
@@ -124,7 +124,8 @@ class BatchSpecScheduler(Scheduler):
                 r = self.reqs[s.rid]
                 d = self.drafts.get(r.rid) or []
                 if (r.rid in self.tracked and len(d) >= n and rows[s.group] + n <= budget
-                        and r.max_tokens - len(r.out) - 1 >= n and self.prof.max_context - (r.L + len(r.out)) - 1 >= n):
+                        and r.max_tokens - len(r.out) - 1 >= n and self.prof.max_context - (r.L + len(r.out)) - 1 >= n
+                        and self._has_pages(r, s, n)):
                     rows[s.group] += n
                     seqs.extend(self._verify_rows(r, s, d[:n]))
                     spec[r.rid] = {"n": n, "drafts": list(d[:n]), "g": r.group, **self.accept.entry(n)}
@@ -171,7 +172,7 @@ class BatchSpecScheduler(Scheduler):
                 r = self.reqs[s.rid]
                 d = self.drafts.get(r.rid) or []
                 room = min(r.max_tokens - len(r.out) - 1, self.prof.max_context - (r.L + len(r.out)) - 1)
-                if r.rid in self.tracked and len(d) >= S and room >= S:
+                if r.rid in self.tracked and len(d) >= S and room >= S and self._has_pages(r, s, min(n, room)):
                     elig.append((self._rank(r.rid), r.last_dec, s, r, d, room))
                 else:
                     out.append(s)
@@ -219,7 +220,7 @@ class BatchSpecScheduler(Scheduler):
             r = self.reqs[s.rid]
             d = self.drafts.get(r.rid) or []
             room = min(r.max_tokens - len(r.out) - 1, self.prof.max_context - (r.L + len(r.out)) - 1)
-            if r.rid in self.tracked and len(d) >= S and room >= S:
+            if r.rid in self.tracked and len(d) >= S and room >= S and self._has_pages(r, s, min(n, room)):
                 e3, e6 = self._expect(r.rid)
                 cand.append([s, r, d, room, 0, e3, e6])
             else:
@@ -256,6 +257,16 @@ class BatchSpecScheduler(Scheduler):
         """Long-block priority: 0 = last block accepted in full, 1 = no block yet, 2 = partial/zero accept."""
         f = self.full.get(rid)
         return 1 if f is None else (0 if f else 2)
+
+    def _has_pages(self, r, s: SeqRows, n: int) -> bool:
+        """Allocate the global pages of a block of n drafts; False when the pool is full. The request then decodes one
+        plain row, and Scheduler.schedule preempts when that row needs a page. (Admission reserves the pages, but a
+        request can hold more than it reserved: KVGroup.insert pins cached copies of pages that it computed again.)"""
+        try:
+            self._alloc_g(r, (s.start + n) // PAGE)
+        except _NeedPages:
+            return False
+        return True
 
     def _verify_rows(self, r, s: SeqRows, drafts: list) -> list[SeqRows]:
         """The request's decode row (anchor at r.pos) widened into a verify block of len(drafts) + 1 rows."""
