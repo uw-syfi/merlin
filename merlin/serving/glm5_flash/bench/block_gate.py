@@ -9,6 +9,8 @@ gate compiles the regions themselves with the engine's own compiler path, on the
   (last); with "l4" appended (k3l4, k1l4; glm-agentx-uc-c64 plan 1 step 2a): that arm at dsa_cp_fuse 4 with the NKI
   combine at AGENTX_UC_C64_PD_D's buckets, "l4n" / "l4x": with the NKI / XLA combine whatever the bucket;
   k2l4* (plan 14): AGENTX_UC_C64_K2_PD_D's config (3 rows per request, 24 rows, the vocab-parallel head) likewise;
+  k3srv: AGENTX_UC_C64_PD_D's config as served; c32n / c32x (bench/step_probe.py --study c32): the same with 8 and 16 rows
+  per DP group and the NKI / XLA combine at the case's bucket; c32q: c32n with bench/dsa_qlat.py's DSA site;
 - one `eng.spec_launch(dpool.iter_plan(ecfg, B, C, "warm"))`: spec_prep, the three decode blocks, the head, combine, the
   MTP passes and spec_next, each lowered and compiled to a NEFF (compile_only, lite_compile_only, native_precompile; no
   NRT), with the served TP8 / world-32 collectives on fake process groups.
@@ -27,6 +29,7 @@ Run it in the task image with a scratch directory mounted at /vibesys/cache (nev
 Plan 14 (j25): a case also needs every module free of cross-core reads that no CoreBarrier puts after the write
 ("barriers"; bench/barrier_scan.py).
 
+--form xh | bf (arm k3srv): the decode blocks in a timing-only form of bench/step_forms.py.
 --only <prefixes> (exploration): compile only the regions whose names start with one of them, the others eager on meta.
 Region-level perf-sim: --cc-flags "--logfile-verbose=info --internal-backend-options=--enable-perf-sim".
 """
@@ -48,6 +51,7 @@ PROFILE = "AGENTX_UC_C32_PD_D"
 WORLD = 32
 ARMS = ("k3", "k1", "k1s")
 L4 = {f"{a}l4{c}": (a, c) for a in ("k3", "k1", "k2") for c in ("", "n", "x")}  # arm -> (its config, the combine)
+K3 = {"k3srv": "", "c32n": "n", "c32x": "x", "c32q": "n"}  # arm -> the combine (`k3_config`)
 LAYERS = (0, 1, 2, 3, 4, 5, 6, 43, 44)  # the served segments: KKK (first), DKKK (middle), DK (last)
 MODULE = "merlin.serving.glm5_flash.bench.block_gate"
 
@@ -93,10 +97,25 @@ def k2_config(S):
         S.MTP_K = mtp
 
 
+def k3_config(S, arm: str, B: int, C: int):
+    """The k 3 decode pool's served engine config; the c32 arms: with 8 and 16 rows, the combine as `l4_config`'s."""
+    import dataclasses
+
+    mtp, S.MTP_K = S.MTP_K, 3
+    try:
+        ecfg = S.engine_config(prof=S.PROFILES["AGENTX_UC_C64_PD_D"])
+    finally:
+        S.MTP_K = mtp
+    if arm == "k3srv":
+        return ecfg
+    return dataclasses.replace(ecfg, spec_rows=(8, 16), dsa_cp_fuse_rows=(8, 16),
+                               dsa_cp_combine_buckets=((B, C),) if K3[arm] == "n" else ())
+
+
 # ---------------------------------------------------------------------------------------------------------- child
 
 
-def child(arm: str, B: int, C: int, rank: int, only: tuple = (), sched: str = "") -> dict:
+def child(arm: str, B: int, C: int, rank: int, only: tuple = (), sched: str = "", form: str = "") -> dict:
     import dataclasses
 
     import torch
@@ -133,6 +152,8 @@ def child(arm: str, B: int, C: int, rank: int, only: tuple = (), sched: str = ""
     ecfgs = KL.configs(S.engine_config())
     if arm.startswith("k2"):  # plan 14: the k 2 pool's config on the same layout
         ecfgs["k2"] = k2_config(S)
+    if arm in K3:
+        ecfgs[arm] = k3_config(S, arm, B, C)
     if arm in L4:
         ecfgs[arm] = l4_config(ecfgs[L4[arm][0]], L4[arm][1], B, C, S.AGENTX_UC_C64_PD_D_CP_COMBINE_BUCKETS)
     if sched:
@@ -143,12 +164,16 @@ def child(arm: str, B: int, C: int, rank: int, only: tuple = (), sched: str = ""
             at.clear()
             base.update(json.loads(sched))
     ecfg = ecfgs[arm]
+    if arm == "c32q":
+        from merlin.serving.glm5_flash.bench import dsa_qlat
+
+        dsa_qlat.install()
     assert S.profile().name == PROFILE and ecfg.world == WORLD and B in ecfg.spec_rows and C in ecfg.spec_buckets, (
         S.profile().name, ecfg.spec_rows, ecfg.spec_buckets)
     t0 = time.time()
     eng = E.Engine(dataclasses.replace(ecfg, layers=LAYERS), rank, WORLD, device=torch.device("meta"),
                    log=lambda *x: print("[engine]", *x, flush=True), defer_pools=True)
-    if arm not in L4:  # (level 4: the engine set the config's own level, rows and combine)
+    if arm not in L4 and arm not in K3:  # (level 4: the engine set the config's own level, rows and combine)
         KL.apply_switches(ecfgs)
     eng.alloc_pools()
     t_eng = time.time() - t0
@@ -165,8 +190,12 @@ def child(arm: str, B: int, C: int, rank: int, only: tuple = (), sched: str = ""
         return fn if eager else orig(name, fn)
 
     eng._compiled = compiled
-    if arm not in L4:
+    if arm not in L4 and arm not in K3:
         KL.set_arm(eng, dict(ecfgs, **{arm: eng.ecfg}), arm)
+    if form:
+        from merlin.serving.glm5_flash.bench import step_forms
+
+        step_forms.Forms(eng).use(form)
     t0 = time.time()
     with compile_only(CompileOptions(target="trn2", logical_nc="2")), lite_compile_only(), native_precompile():
         eng.spec_launch(DPL.iter_plan(ecfg, B, C, "warm", salt=0))
@@ -242,15 +271,16 @@ def scan_log(path: Path) -> dict:
 
 
 def run_case(spec: str, workdir: Path, timeout: int, cc_flags: str, workers: int, only: str = "",
-             tag: str = "", sched: str = "") -> dict:
+             tag: str = "", sched: str = "", form: str = "") -> dict:
     arm, B, C, rank = spec.split(":")
-    assert arm in ARMS or arm in L4, spec
+    assert arm in ARMS or arm in L4 or arm in K3, spec
     case_dir = workdir / (f"{arm}-B{B}-C{C}-r{rank}" + (f"-{tag}" if tag else ""))
     case_dir.mkdir(parents=True, exist_ok=True)
     env = gate_env(case_dir, cc_flags, workers)
     t0 = time.time()
     cmd = [sys.executable, "-B", "-m", MODULE, "--child", arm, B, C, rank] + (["--only", only] if only else [])
     cmd += ["--sched", sched] if sched else []
+    cmd += ["--form", form] if form else []
     with open(case_dir / "stdout.txt", "w") as so, open(case_dir / "stderr.txt", "w") as se:
         try:
             rc = subprocess.run(cmd, cwd=case_dir, env=env, stdout=so, stderr=se, timeout=timeout).returncode
@@ -294,11 +324,14 @@ def main(argv=None):
                     "these comma-separated prefixes; run the others eagerly on meta")
     ap.add_argument("--tag", default="", help="a suffix for the case directories")
     ap.add_argument("--sched", default="", help="exploration: JSON overrides of the r2n2 / r2n3 sites' schedules")
+    ap.add_argument("--form", default="", choices=("", "xh", "bf"), help="a timing-only form of the decode blocks "
+                    "(bench/step_forms.py): arm k3srv")
     a = ap.parse_args(argv)
     if a.child:
         arm, B, C, rank = a.child
         only = tuple(x for x in a.only.split(",") if x)
-        print("CHILD_RESULT " + json.dumps(child(arm, int(B), int(C), int(rank), only, a.sched)), flush=True)
+        print("CHILD_RESULT " + json.dumps(child(arm, int(B), int(C), int(rank), only, a.sched, a.form)),
+              flush=True)
         return 0
     if not a.workdir:
         ap.error("--workdir is required")
@@ -307,7 +340,7 @@ def main(argv=None):
     out = Path(a.out or workdir / "gate.jsonl")
     bad = 0
     for spec in a.cases.split(","):
-        rec = run_case(spec, workdir, a.timeout, a.cc_flags, a.workers, a.only, a.tag, a.sched)
+        rec = run_case(spec, workdir, a.timeout, a.cc_flags, a.workers, a.only, a.tag, a.sched, a.form)
         short = {k: rec.get(k) for k in ("case", "ok", "compiled", "codes", "kernel_spills", "kernel_in_pinned",
                                          "wall_s", "regions", "error")}
         short["sb_spills"] = [m["sb_spills"] for m in rec["modules"]]
