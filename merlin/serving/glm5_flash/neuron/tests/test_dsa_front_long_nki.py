@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import os
+import threading
 
 os.environ.setdefault("NKI_SIMULATOR", "1")
 os.environ.setdefault("NEURON_LOGICAL_NC_CONFIG", "2")
@@ -46,14 +47,18 @@ def _np(t):
 CALLS = []  # (nr, rows_t) of every simulated call (the wiring tests check which form ran)
 
 
+SIM_LOCK = threading.Lock()
+
+
 def sim_front(q, wts, pkc, aux2, n_pools, debug=0, rows_t=0):
     """The kernel under the NKI CPU simulator on the LNC2 grid (the `use_prefill_front_long` override signature)."""
     import numpy as np
 
     CALLS.append((q.shape[0], rows_t))
-    f = nki.simulate(nki.jit(K.dsa_prefill_front_long))[dsa.PREFILL_PROGS]
     kw = {"rows_t": rows_t} if rows_t else {}
-    out = f(q=_np(q), wts=_np(wts), pkc=_np(pkc), aux2=_np(aux2), n_pools=n_pools, debug=debug, **kw)
+    with SIM_LOCK:  # the simulator's backend is process-global: the emulated ranks' threads take turns
+        f = nki.simulate(nki.jit(K.dsa_prefill_front_long))[dsa.PREFILL_PROGS]
+        out = f(q=_np(q), wts=_np(wts), pkc=_np(pkc), aux2=_np(aux2), n_pools=n_pools, debug=debug, **kw)
     outs = out if isinstance(out, (tuple, list)) else (out,)
     packed = torch.from_numpy(np.asarray(outs[0]).astype(np.float32)).to(torch.bfloat16)
     if debug:
@@ -289,9 +294,9 @@ def _compare_on_off(on, off, nv, T, start, P, split):
     rel = float((on["scores"] - off["scores"]).norm() / off["scores"].norm())
     assert rel <= 1e-6, rel
     if not split:
-        pos = (start + torch.arange(T, dtype=torch.int32)).view(1, T)
+        pos = (start + torch.arange(T, dtype=torch.int32)).view(1, T).clamp(max=start + nv - 1)  # (plan 15)
         sel = dsa.select_pools(on["scores"].view(1, T, P), pos, tie="lift")[0]
-        assert torch.equal(sel, sel_on)  # every row, the padding rows past n_valid included
+        assert torch.equal(sel, sel_on)  # every row, the padding rows (at the last valid row's position) included
 
 
 @pytest.mark.parametrize("split,tp", [(False, 1), (True, 2), (True, 4)])
@@ -364,6 +369,7 @@ def test_cp_prefill_segmented_union_rows_t(sim_kernel, monkeypatch, split):
     base, start, nv = S + C, C - T, 450
     stripes = {k: _stripe(ar[k], cpw, dsa.ARENA_PAGE if k == "lat" else dsa.PK_PAGE) for k in ("lat", "pk")}
     prev = _union_on(monkeypatch)
+    monkeypatch.setattr(dsa, "_COMPACT_OVERRIDE", dsa.compact_reference)  # (no second simulated kernel in the threads)
 
     def run(on):
         monkeypatch.setattr(dsa, "PREFILL_FRONT_LONG", on)

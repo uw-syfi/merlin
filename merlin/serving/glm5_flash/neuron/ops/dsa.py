@@ -1858,7 +1858,7 @@ def _front_only_out(sel_t, sc, row_tp: int) -> dict:
 
 
 def arena_forward(x, w, lat, pk, rik, rig, slots, base, start, n_valid, C: int, n: int = 1, own_rows=None,
-                  mask_gather=None, debug: bool = False, coll=None, front_only: bool = False):
+                  mask_gather=None, debug: bool = False, coll=None, front_only: bool = False, end=None):
     """One DSA step on one TP rank over the token arena (AgentX stage 0; see the section comment).
 
     x [B, T, 4096] bf16; w = shard_dsa(...); lat / pk / rik / rig the layer's arena caches (mutated in place); slots
@@ -1878,7 +1878,7 @@ def arena_forward(x, w, lat, pk, rik, rig, slots, base, start, n_valid, C: int, 
     (no union prep, no attention, no o_proj; on the flat CP path the pooled keys are gathered alone, `cp_gather_pk`:
     the latent feeds only the attention) -> {"sel_t": the gathered mask [T / 128 * P, 16] bf16 (`pack_rows_t` blocks
     in gather order), "scores": the front's own-row scores [nr, P] fp32 (None from the fused front without debug),
-    "row_tp": the gather's block order (`split_unpermute`)}. Every op before the return is the served step's own."""
+    "row_tp": the gather's block order (`split_unpermute`)}. Every op before it is the served step's. end: `valid_end_pos`."""
     B, T, D = x.shape
     assert C % KPOOL == 0 and PK_BF16 and pk.dtype == torch.bfloat16, (C, PK_BF16, pk.dtype)
     if front_only and (T == 1 or B != 1):
@@ -1907,7 +1907,7 @@ def arena_forward(x, w, lat, pk, rik, rig, slots, base, start, n_valid, C: int, 
         if C > CP_SEG_FROM_TOKENS:  # long contexts: the attention one context segment at a time
             return _cp_prefill_segmented(x2, q, q_idx, wts, w, lat, pk, base, start, n_valid, C,
                                          own_rows if split else None, mask_gather if split else None, coll[0], cp,
-                                         debug, front_only=front_only)
+                                         debug, front_only=front_only, end=end)
         if front_only:  # plan 30: the pooled keys alone (bitwise `cp_gather_ctx`'s: the same pages, one all-gather)
             pk = cp_gather_pk(pk, base, C, coll[0], cp)
         else:
@@ -1927,8 +1927,8 @@ def arena_forward(x, w, lat, pk, rik, rig, slots, base, start, n_valid, C: int, 
         return y
     assert B == 1, B
     sel_t = None
-    ut = union_t_on(C) and not rowsplit  # issue #74: the front packs its mask across rows (`pack_rows_t`; the fused
-    # front of issue #75 emits that form itself where `front_long_t_ok`, else the torch front)
+    ut = union_t_on(C) and not rowsplit  # issue #74 / #75: the front packs its mask across rows (`pack_rows_t`)
+    pos = valid_end_pos(pos, start, n_valid, end) if union_t_on(C) else pos  # a union bucket: no row past the valid end
     if split and ut:
         tp = T // own_rows.shape[0]
         nr = own_rows.shape[0]
@@ -3049,7 +3049,7 @@ def use_arena_union_lse_kernel(fn):
 
 
 def _cp_prefill_segmented(x2, q, q_idx, wts, w, lat, pk, base_r, start, n_valid, C: int, own_rows, mask_gather, ag,
-                          cp: int, debug: bool, front_only: bool = False):
+                          cp: int, debug: bool, front_only: bool = False, end=None):
     """CP prefill above CP_SEG_FROM_TOKENS (contexts past 262,144 tokens, up to 1,048,576): the indexer front as
     the unsegmented path (on the all-gathered pooled keys: 64 MiB at 1M), then the attention per context segment of
     `cp_seg_pages` logical pages (its latent all-gathered: 128 MiB at CP_SEG_TOKENS) by `dsa_prefill_attn_arena_lse`
@@ -3062,8 +3062,8 @@ def _cp_prefill_segmented(x2, q, q_idx, wts, w, lat, pk, base_r, start, n_valid,
     pkc = cp_gather_pk(pk, base_r, C, ag, cp)
     zero = torch.zeros(1, dtype=torch.int32, device=dev)
     pos = start[:, None] + torch.arange(T, device=dev, dtype=torch.int32)[None, :]
-    split = own_rows is not None and mask_gather is not None
-    sel_t = None
+    pos = valid_end_pos(pos, start, n_valid, end) if union_t_on(C) else pos  # a union bucket: no row past the valid end
+    split, sel_t = own_rows is not None and mask_gather is not None, None
     if split:
         tp = T // own_rows.shape[0]
         nr = own_rows.shape[0]
@@ -3174,3 +3174,23 @@ IMPLS = {
                              "dsa_decode_nki.dsa_decode_tkg over the gathered 4 KiB pool rows + the open pool (decode)",
                       "sparse": "mla_attention_sparse (see above)"},
 }
+
+
+def valid_end(start: int, n: int) -> int:
+    """The last position a row of a prefill chunk of n valid rows at `start` may take (host side; `valid_end_pos`)."""
+    return start + max(n - 1, 0)
+
+
+def valid_end_pos(pos, start, n_valid, end=None):
+    """glm-agentx-uc-c64 plan 15: a prefill chunk's row positions pos [B, T] int32 with no row past `end` [B] int32: the
+    padded rows (t >= n_valid) sit at the last valid row's position (n_valid 0: at start). The arena writes are masked
+    by n_valid, so the rows past the valid end hold what an earlier request left there. A padded row at its own growing
+    position sees those pools and selects some of them in place of real ones; that changes the pool union of its 128-row
+    block, and with it the slot order in which the block's VALID rows sum their selection, so another request's content
+    moved a valid row's rounding (on the device up to 0.4 of a KDA state's norm some layers on: j35). For the pool-union
+    buckets only (`union_t_on`): the superblock scan attends every row over its own mask. Positions stay ascending and a
+    block still spans at most 128 of them (the 33-pool window of `arena_union_prep_t`).
+    end: the engine's host-computed `valid_end` as a tensor input (the served graph then holds no arithmetic on n_valid
+    for it, and a test can run other positions through the SAME graph); None: from start and n_valid, the same values."""
+    end = start + torch.clamp(n_valid - 1, min=0) if end is None else end
+    return torch.minimum(pos, end[:, None])

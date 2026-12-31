@@ -1123,6 +1123,18 @@ a lower-precision radix: stop after 16 key bits and take the boundary bucket's t
 removes up to half of phase 2's count passes, but the bf16 microbenchmark above shows the per-pass cost does not drop.
 Both change the selected set and need real-weight recall / logit-margin validation before any flag.
 
+**Padded rows (glm-agentx-uc-c64 plan 15).** The union is shared by a block's 128 rows, so a padded row's selection
+reaches the valid rows of its block: not their keys or mask, but the slot order they are summed in. Writes are masked by
+`n_valid`, so rows past the valid end hold an earlier request's content; a padded row at its own growing position picked
+some of those pools, and the valid rows of that block moved with what was left there. Seen on the device (j35, real
+weights): from the first DSA layer whose union changed the KDA state differed, by up to 0.407 relative (per-layer L2
+norm) between two contents; with the fix it was bit-equal on 32 of 32 ranks at the three shapes run. `valid_end_pos` puts
+every padded row at the last valid row's position on the union buckets; the engine passes that position as a tensor
+(`Engine.last_pos` -> `end`), so a test can run the former positions through the same graph. Start-up test:
+`service/selftest_pad.py`. The scan buckets keep the growing positions: there each row attends its own mask alone. Test:
+`tests/test_dsa_pad_pos.py`; device check: `bench/pad_stale_served.py`. A cut chunk and a whole chunk can still differ
+by such a rounding (padded and real rows select different pools); that difference repeats.
+
 ## Pool-union gather, part 2: segmented CP prefill, row-packed mask, 65k threshold (issue #74)
 
 The same selector (`PREFILL_UNION`; until integration plan 7 the opt-in `GLM_DSA_PREFILL_UNION=1`). With it False every

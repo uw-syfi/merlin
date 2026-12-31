@@ -3376,7 +3376,7 @@ def cp_lse_case_run(B: int, compile_fn, dev, log, seed: int) -> float:
 
 
 def _t512_union_region(x, w, lat, pk, rik, rig, slots, base, start, n_valid, own_rows, C, ag, rs, rows=None,
-                       own_idx=None):
+                       own_idx=None, end=None):
     """Plan 1: `dsa.arena_forward` of a 512-row chunk with this TP rank's own rows on the CP-striped arena (the
     engine's prefill DSA call) -> y [1, 512, 4096] fp32 (this rank's o_proj partial). rows (debug): (y, the own rows'
     scores at own-row indices `own_idx` (default 0 and nr - 1; the bench) [2, P] fp32, the chunk-order pool mask at
@@ -3385,7 +3385,7 @@ def _t512_union_region(x, w, lat, pk, rik, rig, slots, base, start, n_valid, own
     from merlin.serving.glm5_flash.neuron.ops import dsa
 
     out = dsa.arena_forward(x, w, lat, pk, rik, rig, slots, base, start, n_valid, C, own_rows=own_rows,
-                            mask_gather=ag, debug=rows is not None, coll=(ag, rs))
+                            mask_gather=ag, debug=rows is not None, coll=(ag, rs), end=end)
     if rows is None:
         return out
     nr = own_rows.shape[0]
@@ -3440,7 +3440,7 @@ def t512_union_run_layout(f, w, inputs, own, dev):
     x, c, slots, base, start, n_valid = inputs
     cd = {k: v.to(dev, copy=True) for k, v in c.items()}
     out = f(x.to(dev), w, cd["lat"], cd["pk"], cd["rik"], cd["rig"], slots.to(dev), base.to(dev), start.to(dev),
-            n_valid.to(dev), torch.tensor(own, dtype=torch.int32).to(dev))
+            n_valid.to(dev), torch.tensor(own, dtype=torch.int32).to(dev), end=(start + (n_valid - 1).clamp(min=0)).to(dev))
     out = tuple(o.cpu() for o in out) if isinstance(out, tuple) else out.cpu()
     post = {k: cd[k].cpu() for k in ("lat", "pk")}
     del cd
@@ -3714,7 +3714,7 @@ def union_seg_rows(sel_t, rows, P: int, row_tp: int):
 
 
 def _union_front_region(x, w, lat, pk, rik, rig, slots, base, start, n_valid, own_rows, C, ag, rs, own_idx=(0,),
-                        debug: bool = True):
+                        debug: bool = True, end=None):
     """Plan 30: the front-only selection graph of a dsa_union_t / dsa_union_seg case: `dsa.arena_forward` of the chunk
     with this TP rank's own rows (as `_t512_union_region`) with front_only -> (the row-packed pool mask as the TP
     all-gather leaves it [T / 128 * P, 16] bf16, the own rows' scores at own-row indices own_idx [len(own_idx), P] fp32:
@@ -3724,7 +3724,7 @@ def _union_front_region(x, w, lat, pk, rik, rig, slots, base, start, n_valid, ow
     from merlin.serving.glm5_flash.neuron.ops import dsa
 
     out = dsa.arena_forward(x, w, lat, pk, rik, rig, slots, base, start, n_valid, C, own_rows=own_rows,
-                            mask_gather=ag, debug=debug, coll=(ag, rs), front_only=True)
+                            mask_gather=ag, debug=debug, coll=(ag, rs), front_only=True, end=end)
     nr = own_rows.shape[0]
     if out["row_tp"] * nr != x.shape[1]:
         raise ValueError(f"front-only region: the gather is not the chunk in rank order (row_tp {out['row_tp']}, nr "
@@ -5379,3 +5379,4 @@ def run_determinism(eng, ecfg, rank: int, log, progress=None, *, combine, gather
     return out
 from merlin.serving.glm5_flash.service.selftest_mhc_prefill import install as _install_mhc_prefill; _install_mhc_prefill(globals())  # plan 15
 from merlin.serving.glm5_flash.service.selftest_pd import install as _install_pd; _install_pd(globals())  # glm-agentx-uc-c32 plan 15
+from merlin.serving.glm5_flash.service.selftest_pad import install as _install_pad; _install_pad(globals())  # glm-agentx-uc-c64 plan 15
