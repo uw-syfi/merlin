@@ -206,9 +206,15 @@ class FakePlaneStager:
         self.stats["worker_busy_s"] = self.plane.stats["busy_s"]
         return self.pending
 
-    def drain(self, upto=None):
+    def drain(self, upto=None, deadline=None):
+        """RestoreStager.drain: deadline (plan 173, a time.perf_counter() time): the finished fills at once, then waits
+        for the worker no longer than that; False when a fill up to `upto` is still staged then."""
         while self.staging and (upto is None or self.issued < upto):
+            if deadline is not None and not self.plane.wait_until(self.staging[0], deadline):
+                self.stats["drain_capped"] = self.stats.get("drain_capped", 0) + 1
+                return False
             self.piece(paced=False)
+        return True
 
     def close(self):
         self.plane.close()
@@ -246,6 +252,26 @@ class FakeEngine:
         self.host_peak = 0
         self.host_restores = 0
         self.census_out: list = []  # plan 99: finished census comparisons (group, sid, blocks, equal, differing)
+        # plans 126 / 172 (the spill carry, a P/D prefill pool's spill_carry): this rank's queued spill copies (its
+        # own group's, as HostKV's): seq -> [seq, group, [(gb, hb)]], indexed by (group, gb) and (group, hb); a write
+        # to a queued block, or a read of a queued host block, before its launch is a fence violation (counted, then
+        # AssertionError)
+        self._dq: dict = {}
+        self._dq_gb: dict = {}
+        self._dq_hb: dict = {}
+        self._dq_seq = 0
+        self.spill_defer_on = False
+        self.spill_room = None  # queued copies a pump call may launch at most (None: its max_n): a full in-flight cap
+        self.defer_stats = dict(chunks=0, blocks=0, pumped=0, fenced_w=0, fenced_r=0, ended=0, cancelled_blocks=0,
+                                valve=0, launch_s=0.0, yielded=0)
+        self.carry_yield = False  # plan 172's yield (the fake copies at once: its pumped and valve launches counted)
+        self.defer_violations = 0
+        # plan 172 (carry): the queued copies' blocks (this fake holds every shard: global blocks), the step clock and
+        # each queued copy's decision step (seq -> step), the launches' ages, the chunks carried past their step
+        self._dq_step = 0
+        self._dq_at: dict = {}
+        self.carry_ages: list = []
+        self.carry_counts = dict(carried=0, steps=0, queued_blocks_max=0)
 
     # ---- bookkeeping
     def _alloc_state(self):
@@ -271,6 +297,8 @@ class FakeEngine:
         kv = self.kv[r.group]
         for j in range(a // BLOCK, -(-b // BLOCK)):
             gb = r.blocks[j]
+            if self._dq_gb:
+                self._dq_check_write(r.group, gb)
             kv[gb] = bits(kv.get(gb, 0) if BLOCK * j < a else 0, r.lin, j)
 
     def _sig(self, group, blocks):
@@ -476,14 +504,20 @@ class FakeEngine:
         assert all(u <= self.host_cap for u in units), f"host tier over budget: {units} > {self.host_cap}"
         self.host_peak = max(self.host_peak, max(units))
 
-    def host_spill(self, group, pairs, state=None):
+    def host_spill(self, group, pairs, state=None, defer=False):
         S = self.ecfg.kv_shards
         hbk, hst, units = self.host_blocks[group], self.host_states[group], self.host_units[group]
+        q = defer and self.spill_defer_on and group == self.own  # plan 126: this rank's copies queue
         for gb, hb in pairs:
             assert hb not in hbk and gb in self.kv[group], (hb, gb)
             assert self.allocs[group].refcount(gb) >= 1, f"spill of free block {gb}"
-            self._host_copy(group, gb, hb)
+            if q:
+                hbk[hb] = (gb % S, None)  # the bits at its launch
+            else:
+                self._host_copy(group, gb, hb)
             units[gb % S] += 1
+        if q and pairs:
+            self._dq_add(group, pairs)
         if state is not None:
             handle, hs = state
             assert hs not in hst and handle in self.snapshots[group], (hs, handle)
@@ -503,6 +537,8 @@ class FakeEngine:
 
     def host_free(self, group, hbs, hss):
         hbk, hst, units = self.host_blocks[group], self.host_states[group], self.host_units[group]
+        if self._dq_hb:
+            self._dq_cancel(group, hbs)
         for hb in hbs:
             s, _ = hbk.pop(hb)
             units[s] -= 1
@@ -520,6 +556,8 @@ class FakeEngine:
         if group != self.own:
             return
         hbk = self.host_blocks[group]
+        if self._dq_hb:  # HostKV.census_compare's read fence
+            self._dq_fence_hb(group, [x for p in pairs for x in p])
         got = [(hbk[a][1], hbk[b][1]) for a, b in pairs if a in hbk and b in hbk]
         eq = sum(x == y for x, y in got)
         self.census_out.append((group, sid, len(got), eq, len(got) - eq))
@@ -556,6 +594,9 @@ class FakeEngine:
         al.ensure_blocks(r, depth)
         kv, hbk = self.kv[group], self.host_blocks[group]
         blocks = list(r.blocks[: depth // BLOCK])
+        if self._dq_hb:  # plan 126: RestoreStager.add's read fence, and the targets' write fence (their bits go now)
+            self._dq_fence_hb(group, prefix.hbs)
+            self._dq_fence_gb(group, blocks)
         pairs = [(hbk[hb], gb, j) for j, (hb, gb) in enumerate(zip(prefix.hbs, r.blocks))]  # read the host now
 
         def fill():
@@ -585,6 +626,128 @@ class FakeEngine:
 
     def warm_host(self):
         self._record(dict(op="warm_host", on=bool(self.host_cap)))
+
+    # ---- plans 126 / 172: queued spill copies (Engine.host_spill_* over host_kv.HostKV's queue, fences and carry)
+    def _dq_add(self, group, pairs):
+        for i in range(0, len(pairs), HOST_CHUNK):
+            self._dq_seq += 1
+            rec = [self._dq_seq, group, [tuple(p) for p in pairs[i:i + HOST_CHUNK]]]
+            self._dq[rec[0]] = rec
+            self._dq_at[rec[0]] = self._dq_step
+            for gb, hb in rec[2]:
+                self._dq_gb.setdefault((group, gb), set()).add(rec[0])
+                self._dq_hb[(group, hb)] = rec[0]
+            self.defer_stats["chunks"] += 1
+            self.defer_stats["blocks"] += len(rec[2])
+        cc = self.carry_counts
+        cc["queued_blocks_max"] = max(cc["queued_blocks_max"], self.host_spill_queued_blocks())
+
+    def _dq_launch(self, seq, why):
+        t_in = time.perf_counter()
+        rec = self._dq.pop(seq)
+        age = self._dq_step - self._dq_at.pop(seq)
+        self.carry_ages.append(age)
+        self.carry_counts["carried"] += age > 0
+        g = rec[1]
+        for gb, hb in rec[2]:
+            ss = self._dq_gb[(g, gb)]
+            ss.discard(seq)
+            if not ss:
+                del self._dq_gb[(g, gb)]
+            del self._dq_hb[(g, hb)]
+            self._host_copy(g, gb, hb)
+        self.defer_stats[why] += 1
+        self.defer_stats["yielded"] += self.carry_yield and why in ("pumped", "valve")
+        self.defer_stats["launch_s"] += time.perf_counter() - t_in  # plan 172: the launch thread's wall
+
+    def _dq_fence_gb(self, group, gbs):
+        seqs = set()
+        for gb in gbs:
+            seqs |= self._dq_gb.get((group, gb), set())
+        for seq in sorted(seqs):
+            self._dq_launch(seq, "fenced_w")
+
+    def _dq_fence_hb(self, group, hbs):
+        seqs = {self._dq_hb[(group, hb)] for hb in hbs if (group, hb) in self._dq_hb}
+        for seq in sorted(seqs):
+            self._dq_launch(seq, "fenced_r")
+
+    def _dq_cancel(self, group, hbs):
+        for hb in hbs:
+            seq = self._dq_hb.pop((group, hb), None)
+            if seq is None:
+                continue
+            rec = self._dq[seq]
+            i = next(i for i, p in enumerate(rec[2]) if p[1] == hb)
+            gb, _ = rec[2].pop(i)
+            ss = self._dq_gb[(group, gb)]
+            ss.discard(seq)
+            if not ss:
+                del self._dq_gb[(group, gb)]
+            if not rec[2]:
+                del self._dq[seq]
+                del self._dq_at[seq]
+            self.defer_stats["cancelled_blocks"] += 1
+
+    def _dq_check_write(self, group, gb):
+        if (group, gb) in self._dq_gb:
+            self.defer_violations += 1
+            raise AssertionError(f"plan 126 fence violation: block {gb} of group {group} written before its queued "
+                                 f"spill copy launched")
+
+    def host_spill_deferrable(self):
+        return bool(self.host_cap)
+
+    def host_spill_defer(self, on):
+        self.spill_defer_on = bool(on)
+
+    def host_spill_queued(self):
+        return len(self._dq)
+
+    def host_spill_fence_write(self, group, blocks):
+        if group == self.own and self._dq:
+            self._dq_fence_gb(group, blocks)
+
+    def host_spill_drain(self):
+        for seq in list(self._dq):
+            self._dq_launch(seq, "ended")
+
+    def host_spill_defer_stats(self):
+        return dict(self.defer_stats, queued=len(self._dq), violations=self.defer_violations)
+
+    # ---- plan 172 (carry): the fake's queue in its blocks (every shard's: the fake holds them all)
+    def host_spill_carry(self, max_n):
+        n = max_n if self.spill_room is None else min(max_n, self.spill_room)
+        b = 0
+        for seq in list(self._dq)[:n]:
+            b += len(self._dq[seq][2])
+            self._dq_launch(seq, "pumped")
+        return b
+
+    def host_spill_queued_blocks(self):
+        return sum(len(rec[2]) for rec in self._dq.values())
+
+    def host_spill_carry_step(self):
+        self._dq_step += 1
+        self.carry_counts["steps"] += 1
+
+    def host_spill_valve(self, keep):
+        n = 0
+        while self._dq and self.host_spill_queued_blocks() > keep:
+            self._dq_launch(next(iter(self._dq)), "valve")
+            n += 1
+        return n
+
+    def host_spill_launch_s(self):
+        return float(self.defer_stats.get("launch_s", 0.0))
+
+    def host_spill_yield(self, on):
+        self.carry_yield = bool(on)
+
+    def host_spill_carry_stats(self):
+        a = sorted(self.carry_ages)
+        return dict(self.carry_counts, queued=len(self._dq), queued_blocks=self.host_spill_queued_blocks(),
+                    launches=len(a), age_max=a[-1] if a else None, age_p99=a[int(0.99 * (len(a) - 1))] if a else None)
 
     def warm_copy(self):
         self.launches += 4 if self.allocs[0].bank else 2

@@ -25,6 +25,10 @@ Contract:
 - An exception in a job stops the worker. That job and every later one fail. The main thread's next `check` or
   `result` raises HostPlaneError with the worker's traceback, so a rank never runs on after a failed restore. It
   never hangs on one either: `result` gives up after `stall_s` and reports the worker's state.
+- A job that reads host-tier units (`reads_host_units`: the restore slices' reads, the census, the export's host
+  rows) is never urgent: HostKV.fence_read orders a reader after the spill puts queued before it by this FIFO rule
+  only, and plan 172's carried puts are normal jobs that an urgent reader would overtake. `submit` raises
+  HostPlaneError on such a job (a check of one attribute on urgent submits only; it never waits).
 """
 
 from __future__ import annotations
@@ -39,6 +43,18 @@ PLANE_STALL_S = 120.0  # a job not done this long after the main thread started 
 
 class HostPlaneError(RuntimeError):
     pass
+
+
+def reads_host_units(fn):
+    """Mark a job function that reads host-tier units: HostPlane refuses it as an urgent job (module docstring)."""
+    fn.reads_host_units = True
+    return fn
+
+
+def _check_urgent(plane: str, fn, name: str) -> None:
+    if getattr(fn, "reads_host_units", False):
+        raise HostPlaneError(f"{plane}: {name} reads host units and was submitted urgent; it would run ahead of the "
+                             f"normal spill puts queued before it (HostKV.fence_read's order)")
 
 
 class Job:
@@ -70,6 +86,8 @@ class HostPlane:
 
     # ---------------------------------------------------------------------------------------- main thread
     def submit(self, fn, *args, name: str = "job", urgent: bool = False) -> Job:
+        if urgent:
+            _check_urgent(self.name, fn, name)
         job = Job(fn, args, name)
         with self.cv:
             if self.closed:
@@ -86,6 +104,8 @@ class HostPlane:
     def submit_job(self, job: Job, urgent: bool = False) -> Job:
         """Queue a Job made earlier (plan 133: a restore slice's H2D copies, queued by the pool thread that read its
         rows). A job queued after `close` is failed, not run (its stager is gone)."""
+        if urgent:
+            _check_urgent(self.name, job.fn, job.name)
         with self.cv:
             if self.closed:
                 job.error = (HostPlaneError(f"{self.name}: closed before {job.name} was queued"), "")
@@ -135,6 +155,31 @@ class HostPlane:
             e, tb = job.error
             raise HostPlaneError(f"{self.name}: {job.name} failed on the worker: {type(e).__name__}: {e}\n{tb}") from e
         return job.value
+
+    def wait_until(self, job: Job, deadline: float) -> bool:
+        """Plan 173: wait for the job until `deadline` (a time.perf_counter() time): True once it is done, False at
+        the deadline (nothing raised: the caller decides, e.g. postpones what needs the job). A failed or dead worker
+        raises HostPlaneError as `result` does, and so does a wait past stall_s (a deadline that far out is `result`'s
+        stall). The job's own error is `result`'s to raise. A wait counts in stats wait_s / waits as result's."""
+        if job.done:
+            return True
+        t0 = time.perf_counter()
+        end = min(float(deadline), t0 + self.stall_s)
+        with self.cv:
+            while not job.done:
+                self._raise_locked()
+                left = end - time.perf_counter()
+                if left <= 0:
+                    if end < float(deadline):
+                        raise HostPlaneError(
+                            f"{self.name} stalled: {job.name} not done {time.perf_counter() - t0:.1f} s after the "
+                            f"main thread started waiting (running {self.current}, {self.queued} queued, worker "
+                            f"alive {self.th is not None and self.th.is_alive()})")
+                    break
+                self.cv.wait(min(left, 1.0))
+        self.stats["wait_s"] += time.perf_counter() - t0
+        self.stats["waits"] += 1
+        return job.done
 
     @property
     def queued(self) -> int:

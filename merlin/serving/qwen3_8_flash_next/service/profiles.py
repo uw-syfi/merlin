@@ -403,6 +403,18 @@ class PDPrefillProfile(AgentXFP8Profile):
     # plan 96: host-tier-sourced P->D exports in export2's final form (pd_prefill_sched._xnew, the export's rows below
     # the restored prefix read from the rank's host tier; False: every export's rows from the device, main's)
     host_export: bool = False
+    # plan 173: agreed restore readiness (pd_prefill_sched "Agreed restore readiness"; PD_200M_RESTORE_AGREE): the
+    # pool's ranks agree every step which due restore batches every rank issued; a group's batch that one rank could
+    # not issue by the step's end waits a step on every rank (False: the full restore drain, main's).
+    # restore_agree_wait_ms: the step-end drain's wait for the host-plane worker before it postpones (0-1,000 ms);
+    # restore_agree_verify: every n-th released postponed batch is read back and compared (0: none)
+    restore_agree: bool = False
+    restore_agree_wait_ms: float = 10.0
+    restore_agree_verify: int = 0
+    # plans 126 / 172: the spill carry (pd_prefill_sched "Spill carry", host_kv's spill carry note;
+    # PD_200M_SPILL_CARRY): the host tiers' proactive and evict spills queue their KV gathers, launched over the
+    # following steps' pieces behind the fences (False: every gather launches at its decision, main's)
+    spill_carry: bool = False
 
     def engine_kwargs(self) -> dict:
         from merlin.serving.qwen3_8_flash_next.neuron.engine.config import PD_PREFILL_IMPLS, PREFILL_PLE_TP_SHARD_ENV
@@ -502,6 +514,10 @@ class PDDecodeProfile(AgentXFP8Profile):
     # tp_rank, main's) or "dma" (rank_select.rank_block on tp_index; the served deployment's decode pool,
     # PD_200M_ROW_SELECT); FLASHNEXT_ROW_SELECT overrides
     row_select: str = "index"
+    # plan 151: the MTP draft heads over the world vocab slices (EngineConfig.lm_head_world): "0" (the TP slice heads,
+    # main's) or "mtp" (the world-vocab draft heads; the served deployment's decode pool, PD_200M_LM_HEAD_WORLD);
+    # FLASHNEXT_LM_HEAD_WORLD overrides
+    lm_head_world: str = "0"
 
     def grid(self) -> Grid:
         """Every decode bucket at every context bucket; with plan 100's decode rungs the lower rungs only at the
@@ -513,7 +529,7 @@ class PDDecodeProfile(AgentXFP8Profile):
 
     def engine_kwargs(self) -> dict:
         from merlin.serving.qwen3_8_flash_next.neuron.engine.config import (
-            PD_DECODE_IMPLS, PLE_TP_SHARD_ENV, ROW_SELECT_ENV)
+            LM_HEAD_WORLD_ENV, PD_DECODE_IMPLS, PLE_TP_SHARD_ENV, ROW_SELECT_ENV)
 
         # moe_pad_rows: a B10 bucket's 30 rows per chip are padded to 32 and sliced (T = 256); B8 is unchanged.
         # G1 with the PLE window (one state slot per request) and the classic GDN layouts dropped.
@@ -532,6 +548,8 @@ class PDDecodeProfile(AgentXFP8Profile):
         kw["pd_bulk_io"] = self.pd_bulk_io
         # plan 165: the decode MoE world row gather's rank slice (index | dma); FLASHNEXT_ROW_SELECT overrides
         kw["row_select"] = os.environ.get(ROW_SELECT_ENV, "").strip() or self.row_select
+        # plan 151: the MTP draft heads' vocab slices (0 | mtp); FLASHNEXT_LM_HEAD_WORLD overrides
+        kw["lm_head_world"] = os.environ.get(LM_HEAD_WORLD_ENV, "").strip() or self.lm_head_world
         return kw
 
 
@@ -1159,13 +1177,24 @@ if "PD_DECODE_8C_B16_V2G" in PROFILES:
     PD_200M_BULK_IO = (("pd_bulk_io", True),)
     # plan 105's scheduler walks (E2E11b j754's launch; decision-equal)
     PD_T4096_SCHED_WALKS = (("sched_rematch", True), ("sched_keys", True))
+    # plan 173 (E2E15 j796's FLASHNEXT_PD_RESTORE_AGREE=1, _WAIT_MS=0 and _VERIFY=64): the served prefill pools' ranks
+    # agree each step's due restores (pd_prefill_sched "Agreed restore readiness"; its start-up self-test on every
+    # rank): a group's due batch that one rank's step-end drain could not issue without waiting for the host-plane
+    # worker waits a step on every rank, and every 64th released postponed batch is read back
+    PD_200M_RESTORE_AGREE = (("restore_agree", True), ("restore_agree_wait_ms", 0.0), ("restore_agree_verify", 64))
+    # plans 126 / 172 (E2E15 j796's FLASHNEXT_SPILL_DEFER=carry with _CARRY_BLOCKS=512, _CARRY_MAX=4096, the gate on
+    # and the yield at its default: host_kv's SPILL_CARRY_BLOCKS / SPILL_CARRY_MAX, the scheduler's carry_gate /
+    # carry_yield): the served prefill pools carry their spill gathers (its start-up self-test on every rank)
+    PD_200M_SPILL_CARRY = (("spill_carry", True),)
     _PREFILL_FP8KV_T4096_POOLS = (
         PoolSpec("prefill0", "prefill", "PD_PREFILL_4C_MTP_FP8KV_T4096", 4,
                  PD_HOST_TIER_V2 + PD_T4096_SNAPSHOTS + PD_T4096_PLE + PD_200M_HOST_CODEC + PD_T4096_HOST
-                 + PD_200M_BULK_IO + PD_T4096_SCHED_WALKS + PD_T4096_CACHE),
+                 + PD_200M_BULK_IO + PD_T4096_SCHED_WALKS + PD_T4096_CACHE + PD_200M_RESTORE_AGREE
+                 + PD_200M_SPILL_CARRY),
         PoolSpec("prefill1", "prefill", "PD_PREFILL_4C_MTP_FP8KV_T4096", 4,
                  PD_HOST_TIER_V2 + PD_T4096_SNAPSHOTS + PD_T4096_PLE + PD_200M_HOST_CODEC + PD_T4096_HOST
-                 + PD_200M_BULK_IO + PD_T4096_SCHED_WALKS + PD_T4096_CACHE),
+                 + PD_200M_BULK_IO + PD_T4096_SCHED_WALKS + PD_T4096_CACHE + PD_200M_RESTORE_AGREE
+                 + PD_200M_SPILL_CARRY),
     )
     _PREFILL_FP8KV_1X8P_POOLS = (
         PoolSpec("prefill0", "prefill", "PD_PREFILL_8C_MTP_FP8KV", 8, PD_HOST_TIER_V2 + PD_200M_SNAPSHOTS),
@@ -1179,6 +1208,10 @@ if "PD_DECODE_8C_B16_V2G" in PROFILES:
     # their rank slice by DMA (rank_select.rank_block on the tp_index input; its start-up self-test on every rank).
     # Every other pool keeps main's index_select
     PD_200M_ROW_SELECT = (("row_select", "dma"),)
+    # plan 151 r6 (E2E15 j796's FLASHNEXT_LM_HEAD_WORLD=mtp): the served decode pool's MTP draft heads argmax over the
+    # world vocab slices (V / 32 rows per rank, one packed world all-gather; its start-up self-test on every rank).
+    # Every other pool keeps main's TP slice heads
+    PD_200M_LM_HEAD_WORLD = (("lm_head_world", "mtp"),)
     PROFILES["AGENTX_PD16_200M_B16_K3_V2"] = replace(
         PROFILES["AGENTX_PD16_200M_B16_K3"], name="AGENTX_PD16_200M_B16_K3_V2",
         arena_bytes=16 * 10**9, host_reserve_gb=85.0, numa_split_roles=True,
@@ -1200,14 +1233,16 @@ if "PD_DECODE_8C_B16_V2G" in PROFILES:
     # decode tries and prefill tiers, every pool's exchange and agree through its shared-memory ring, the exchange
     # header's numpy view, the decode chain's native PLE embed and own-group-first read-back (plan 141, E2E14 j785), the
     # long-lived shared mappings in 64 MiB VMA pieces (plan 164), the prefill pools' host relink with a verify sample
-    # every 64th relink (plan 167); the decode pool's MoE row gathers slice by DMA (plan 165 route c,
-    # PD_200M_ROW_SELECT); glibc's 8 MiB trim threshold, set after the RAM guard (plan 164 late); the frontend's chat
+    # every 64th relink (plan 167), their agreed restore readiness (plan 173, PD_200M_RESTORE_AGREE) and their spill
+    # carry (plans 126 / 172, PD_200M_SPILL_CARRY); the decode pool's MoE row gathers slice by DMA (plan 165 route c,
+    # PD_200M_ROW_SELECT) and its MTP draft heads argmax over the world vocab slices (plan 151,
+    # PD_200M_LM_HEAD_WORLD); glibc's 8 MiB trim threshold, set after the RAM guard (plan 164 late); the frontend's chat
     # records carry their block hashes; and the supervisor's prompt slab and tokenize memo.
     PROFILES["AGENTX_PD16_200M_B24_K3_T4096"] = replace(
         PROFILES["AGENTX_PD16_200M_B24_K3_V2"], name="AGENTX_PD16_200M_B24_K3_T4096",
         pool_specs=_PREFILL_FP8KV_T4096_POOLS + (
             PoolSpec("decode", "decode", "PD_DECODE_8C_B24_V2G_K3_FP8KV_LA", 8,
-                     PD_200M_DECODE_PLACEMENT + PD_200M_BULK_IO + PD_200M_ROW_SELECT),),
+                     PD_200M_DECODE_PLACEMENT + PD_200M_BULK_IO + PD_200M_ROW_SELECT + PD_200M_LM_HEAD_WORLD),),
         arena_bytes=44_188 * 452_608, host_reserve_gb=95.0, numa_decode_cpu_frac=0.4, supervisor_gc=30,
         announce="soft", async_handoff=True, async_restore=True, gc_sync=(1024, 1024), stats_period_s=(0.5, 2.0),
         ple_resident="populate", rank_threads=1, inbox_reader=True, record_hashes=True, native_trie=("dec", "tier"),

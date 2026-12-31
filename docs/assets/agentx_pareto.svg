@@ -71,8 +71,8 @@
 <polygon points="383.1,524.2 389.1,530.2 383.1,536.2 377.1,530.2" fill="#4f46e5" stroke="#ffffff" stroke-width="1.5"><title>H100 C4 (MTP): 224.7 tok/s/user, 6.6M tok/$</title></polygon>
 <polygon points="348.5,509.4 354.5,515.4 348.5,521.4 342.5,515.4" fill="#4f46e5" stroke="#ffffff" stroke-width="1.5"><title>H100 C8 (MTP): 200.8 tok/s/user, 14.9M tok/$</title></polygon>
 <polygon points="241.6,491.9 247.6,497.9 241.6,503.9 235.6,497.9" fill="#4f46e5" stroke="#ffffff" stroke-width="1.5"><title>H100 C16 (MTP): 126.9 tok/s/user, 24.7M tok/$</title></polygon>
-<circle cx="100.3" cy="254.9" r="10.5" fill="#ea580c" fill-opacity="0.16"/>
-<circle cx="100.3" cy="254.9" r="6" fill="#ea580c" stroke="#ffffff" stroke-width="2"><title>16x Trn2 C256 (8P:8D, K=3 MTP): 29.2 tok/s/user, 160.9M tok/$</title></circle>
+<circle cx="100.6" cy="254.8" r="10.5" fill="#ea580c" fill-opacity="0.16"/>
+<circle cx="100.6" cy="254.8" r="6" fill="#ea580c" stroke="#ffffff" stroke-width="2"><title>16x Trn2 C256 (8P:8D, K=3 MTP, j796): 25,933.08 tok/s/chip, 29.42 tok/s/user median, 161.0M tok/$</title></circle>
 <text x="114.1" y="146.9" text-anchor="start" class="lbl-h200">C64 (223.7M, no MTP)</text>
 <text x="152.6" y="180.5" text-anchor="start" class="lbl-h200">C40 (204.9M)</text>
 <text x="190.3" y="236.0" text-anchor="start" class="lbl-h200">C28</text>
@@ -83,11 +83,11 @@
 <text x="241.6" y="486.9" text-anchor="middle" class="lbl-h100">H100 C16 (24.7M)</text>
 <text x="344.5" y="505.4" text-anchor="middle" class="lbl-h100">C8</text>
 <text x="404.9" y="527.2" text-anchor="middle" class="lbl-h100">C1</text>
-<line x1="100.3" y1="263.9" x2="110.0" y2="326.0" stroke="#ea580c" stroke-width="1.3"/>
+<line x1="100.6" y1="263.8" x2="110.0" y2="326.0" stroke="#ea580c" stroke-width="1.3"/>
 <rect x="66.0" y="326.0" width="160.0" height="54.0" rx="6" fill="#fff7ed" stroke="#fdba74" stroke-width="1.1"/>
-<text x="75.0" y="342.0" class="lbl-trn2">16x Trn2 · 160.9M tok/$</text>
-<text x="75.0" y="357.5" class="lbl-sub">25.9k tok/s/chip (C256)</text>
-<text x="75.0" y="372.0" class="lbl-sub">29.2 tok/s · 6.5× H100</text>
+<text x="75.0" y="342.0" class="lbl-trn2">16x Trn2 · 161.0M tok/$</text>
+<text x="75.0" y="357.5" class="lbl-sub">25,933.08 tok/s/chip (C256)</text>
+<text x="75.0" y="372.0" class="lbl-sub">29.42 tok/s/user · 6.5× H100</text>
 <rect data-role="legend" data-panel="qwen" x="318" y="108" width="164" height="94" rx="7" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/>
 <line x1="330" y1="126" x2="354" y2="126" stroke="#0d9488" stroke-width="2.4"/>
 <rect x="337.8" y="121.8" width="8.4" height="8.4" rx="1.6" fill="#0d9488"/>

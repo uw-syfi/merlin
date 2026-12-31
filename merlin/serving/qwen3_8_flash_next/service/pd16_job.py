@@ -101,6 +101,16 @@ KV_DIAG = os.environ.get("FLASHNEXT_PD_KV_DIAG", "") == "1"
 TURN_REPEATS = 3  # S-P4: each turn-3 / single-shot pair is run again this many times (same prompt and placement)
 MARGIN_LO, MARGIN_HI, MARGIN_STEPS = 1e-3, 32.0, 8  # S-P4 margin probe: bracket (logits) and bisection steps
 MARGIN_SEED_BASE = 9_100_000  # seeds scanned for the probe's uniform
+# FLASHNEXT_PD_TURN1_MARGINS (report only; E2E15, plan 168's TO DO): after the last suite and before AgentX, the
+# top-1 / top-2 logit margin at turn-1 output positions of the multiturn suite's sessions (Smoke.turn1_margins; summary
+# turn1_margins), read as S-P4's margin probe reads one: teacher-forced one-token requests (the prefill head's y1),
+# greedy, then top_k 2 draws at bisected temperatures with one seed, once on each prefill pool of a session (turn 1's,
+# which the single-shot shares, and turn 3's). Request knobs only: no served program changes.
+# Unset, empty, "0" or "off": off. Else a comma list of "all" ("1" / "on"): every turn-1 position, screened with the
+# bracket [MARGIN_LO, CLEAR] (a clear position costs 2 requests, a near-tie is bisected), and "k<N>": output position
+# N of every session with S-P4's bracket [MARGIN_LO, MARGIN_HI]; e.g. "all,k0,k4". No suite, flag, kill or gate reads
+# the result.
+TURN1_MARGINS_ENV = "FLASHNEXT_PD_TURN1_MARGINS"
 NEURON_SYSFS = Path("/sys/devices/virtual/neuron_device")
 
 
@@ -494,6 +504,55 @@ def probe_margin(greedy, draw, ell: float, lo: float = MARGIN_LO, hi: float = MA
     return dict(top1=top1, top2=next(iter(others)) if len(others) == 1 else None, other_ids=sorted(others),
                 margin_lo=rnd(a), margin_hi=rnd(b), margin=rnd(math.sqrt(a * b)) if a and b else None,
                 near_tie=near, consistent=len(others) <= 1 and monotone, draws=draws)
+
+
+def turn1_margin_spec(raw: str | None) -> dict | None:
+    """FLASHNEXT_PD_TURN1_MARGINS parsed: None (off) or dict(all=screen every turn-1 position, full=the positions that
+    get S-P4's full bracket). ValueError on anything else: parse_args stops the job before the service starts."""
+    raw = (raw or "").strip()
+    if raw.lower() in ("", "0", "off"):
+        return None
+    every, full = False, set()
+    for item in raw.split(","):
+        x = item.strip().lower()
+        if x in ("all", "1", "on"):
+            every = True
+        elif len(x) > 1 and x[0] == "k" and x[1:].isdigit():
+            full.add(int(x[1:]))
+        else:
+            raise ValueError(f"{TURN1_MARGINS_ENV}={raw!r}: a comma list of 'all' and 'k<N>' (output position N), "
+                             f"e.g. 'all,k0,k4'; unset, '0' or 'off' is off")
+    return dict(all=every, full=sorted(full))
+
+
+def turn1_brief(res: dict) -> dict:
+    """The log line of Smoke.turn1_margins: its cost, its near-ties and every full-bracket position's margin."""
+    if not isinstance(res, dict) or "sessions" not in res:
+        return {k: res.get(k) for k in ("error", "skipped", "seconds")} if isinstance(res, dict) else {}
+    full = {}
+    for s in res["sessions"]:
+        for side, rows in s["sides"].items():
+            for r in rows:
+                if r["bracket_hi"] == MARGIN_HI:
+                    full[f"s{s['session']} k{r['k']} {side}"] = [r["top1"], r["top2"], r["margin_lo"], r["margin_hi"]]
+    return dict(requests=res["requests"], probed=res["probed"], near_ties=len(res["near_ties"]),
+                seconds=res.get("seconds"), full=full)
+
+
+def turn1_margins_step(smoke, alive: bool, spec: dict) -> dict:
+    """The runner's FLASHNEXT_PD_TURN1_MARGINS step after the last suite (report only): Smoke.turn1_margins, timed.
+    A failure is recorded, never raised: the AgentX phase runs as without the probe."""
+    t0 = time.monotonic()
+    if not alive:
+        res = dict(skipped="service not alive")
+    else:
+        try:
+            res = smoke.turn1_margins(spec)
+        except Exception as e:  # noqa: BLE001 - report only
+            traceback.print_exc()
+            res = dict(error=f"{type(e).__name__}: {e}")
+    res["seconds"] = round(time.monotonic() - t0, 1)
+    return res
 
 
 def cross_group(rows_by_group: dict) -> list:
@@ -1162,6 +1221,7 @@ class Smoke:
     # -------------------------------------------------------------- S-P4
     def s_multiturn(self) -> dict:
         n_out, out = self.a.turn_tokens, dict(sessions=[])
+        self.mt_turn1 = []  # each session's turn 1 and placements, for turn1_margins (read nowhere else)
         sessions = [(0, 1 % self.G, 2 % self.G, 0)]
         if self.G >= 6:
             sessions.append((4, 5, 6, 1 % self.P))
@@ -1216,6 +1276,8 @@ class Smoke:
             if kd is not None and self.a.margin_steps > 0:
                 s["margin_probe"] = self.margin_probe(si, prompt, kd, sides, dict(turn3=a, single=b))
             out["sessions"].append(s)
+            self.mt_turn1.append(dict(session=si, prompt=list(base), tokens=list(rows[0]["tokens"]),
+                                      sides=dict(turn1=dict(pool=p1, chip=g1), **sides)))
         out["mechanics_ok"] = all(s["turn2_retention"] and s["turn2_prefill_hit"] and s["turn3_cold_decode"]
                                   for s in out["sessions"])
         out["outputs_equal"] = all(s["turn3_vs_single_equal"] for s in out["sessions"])
@@ -1280,6 +1342,77 @@ class Smoke:
             res = {name: f.result() for name, f in futs.items()}
         self.settle()
         return dict(k=k, seed=seed, logit_u=round(ell, 6), **res)
+
+    def turn1_margins(self, spec: dict) -> dict:
+        """FLASHNEXT_PD_TURN1_MARGINS (report only; run after the last suite): the top-1 / top-2 logit margin at turn-1
+        output positions of every multiturn session, by probe_margin as margin_probe reads one (teacher-forced
+        requests of turn 1's prompt + its output [:k], one output token each: the prefill head's y1; greedy, then
+        top_k 2 draws at the bisection's temperatures with margin_seed's seed), once on each prefill pool of the
+        session's placements: turn 1's (side turn1) and S-P4's turn 3's (turn3). The single-shot's pool is turn 1's,
+        and a one-token request's y1 never reaches the decode group that pd.chip pins, so a side on a pool already
+        probed is not probed again; aliases names the side measured for it (j785 prefilled turn 1, the single-shot
+        and its S-P4 probe on one chip: prefill0 chip 1, prefill1 chip 7). spec["all"]: every turn-1 position with
+        the screening bracket [MARGIN_LO, CLEAR] (a clear position, m > CLEAR, costs 2 requests); spec["full"]
+        positions: S-P4's bracket [MARGIN_LO, MARGIN_HI]. One thread per session and pool. Each row: the in-turn
+        token at k (generated), whether the probe's top-1 is it, and probe_margin's fields."""
+        recorded = getattr(self, "mt_turn1", None) or []
+        if not recorded:
+            return dict(skipped="the multiturn suite recorded no turn 1")
+        seed, ell = margin_seed()
+        full = set(spec["full"])
+
+        def run(s: dict, side: str, pool: int, chip: int, ks: list) -> tuple[list, int]:
+            n, rows = [0], []
+            for k in ks:
+                pre = s["prompt"] + s["tokens"][:k]
+
+                def one(pre=pre, **knobs):
+                    n[0] += 1
+                    r = self.cli.generate(f"pd16-mt{s['session']}-t1m-{side}-{n[0]}", pre, 1,
+                                          pd=dict(pool=pool, chip=chip, accept="real", **knobs))
+                    return (r["tokens"] or [None])[0]
+
+                hi = MARGIN_HI if k in full else CLEAR
+                n0 = n[0]
+                res = probe_margin(one, lambda T: one(sample=[T, 2, 1.0], seed=seed), ell, hi=hi,
+                                   steps=self.a.margin_steps)
+                gen = s["tokens"][k]
+                rows.append(dict(k=k, bracket_hi=hi, generated=gen, generated_is_top1=gen == res["top1"],
+                                 requests=n[0] - n0, **res))
+            return rows, n[0]
+
+        jobs, aliases = [], []
+        for i, s in enumerate(recorded):
+            n_tok = len(s["tokens"])
+            ks = sorted(set(range(n_tok) if spec["all"] else ()) | {k for k in full if k < n_tok})
+            probed, alias = {}, {}  # prefill pool -> the side probed there; side -> the side measured for it
+            for side, v in s["sides"].items():
+                if v["pool"] in probed:
+                    alias[side] = probed[v["pool"]]
+                    continue
+                probed[v["pool"]] = side
+                jobs.append((i, side, v["pool"], v["chip"], ks))
+            aliases.append(alias)
+        with ThreadPoolExecutor(len(jobs)) as ex:
+            futs = [ex.submit(run, recorded[i], side, pool, chip, ks) for i, side, pool, chip, ks in jobs]
+            got = [f.result() for f in futs]
+        self.settle()
+        out = dict(spec=spec, seed=seed, logit_u=round(ell, 6), steps=self.a.margin_steps,
+                   brackets=dict(screen=[MARGIN_LO, CLEAR], full=[MARGIN_LO, MARGIN_HI]), sessions=[], near_ties=[],
+                   requests=sum(c for _, c in got), probed=sum(len(r) for r, _ in got))
+        for s, alias in zip(recorded, aliases):
+            out["sessions"].append(dict(session=s["session"], placements=s["sides"], aliases=alias,
+                                        prompt=len(s["prompt"]), turn1_digest=digest(s["tokens"]),
+                                        turn1=list(s["tokens"]), sides={}))
+        for (i, side, *_), (rows, _) in zip(jobs, got):
+            s = recorded[i]
+            out["sessions"][i]["sides"][side] = rows
+            for r in rows:
+                if r["near_tie"] is not False:  # m <= CLEAR, or a bracket that straddles it
+                    out["near_ties"].append(dict(session=s["session"], side=side, k=r["k"], generated=r["generated"],
+                                                 top1=r["top1"], top2=r["top2"], margin=r["margin"],
+                                                 margin_lo=r["margin_lo"], margin_hi=r["margin_hi"]))
+        return out
 
     # -------------------------------------------------------------- S-P5
     def al_prompts(self) -> list:
@@ -1985,6 +2118,10 @@ def parse_args(argv=None):
                     help="JSON over the frozen PREDICTION (job A's): tput_per_chip, go, kill and a note, e.g. job C's "
                          "simulator prediction frozen in its submit note")
     a = ap.parse_args(argv)
+    try:
+        turn1_margin_spec(os.environ.get(TURN1_MARGINS_ENV))  # a bad value stops the job before the service starts
+    except ValueError as e:
+        ap.error(str(e))
     if a.decode_batch == 16:
         if a.profile not in ("AGENTX_PD16", B16_PROFILE, B16_V2G_PROFILE):
             ap.error(f"--decode-batch 16 serves {B16_PROFILE}, not --profile {a.profile}")
@@ -2119,6 +2256,12 @@ def main(argv=None) -> int:
             S["suites"][name]["seconds"] = round(time.monotonic() - t0, 1)
             brief = {k: v for k, v in S["suites"][name].items() if k in BRIEF}
             log(f"suite {name}: {json.dumps(brief)}")
+            save()
+        t1m = turn1_margin_spec(os.environ.get(TURN1_MARGINS_ENV))
+        if t1m is not None:  # report only, after every suite: no suite, flag, kill or gate reads it
+            log(f"turn-1 margins (report only): {json.dumps(t1m)}")
+            S["turn1_margins"] = turn1_margins_step(smoke, svc.alive(), t1m)
+            log(f"turn-1 margins: {json.dumps(turn1_brief(S['turn1_margins']))}")
             save()
         gate = bench_gate(S) if not a.no_bench else None
         if sampler.guard_hit is not None:

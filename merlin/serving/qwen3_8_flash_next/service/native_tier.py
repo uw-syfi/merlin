@@ -703,6 +703,9 @@ class NativeHostTier:
         self.hold_restores = False
         self.restoring: list = []
         self.exporting: list = []
+        # plans 126 / 172 (HostTier.defer_causes, set by the P/D prefill scheduler with the pool profile's
+        # spill_carry): the spills of these causes queue their KV gathers on the io's store (its fences keep the bytes)
+        self.defer_causes: frozenset = frozenset()
         # plan 167 (HostTier.verify / vstats): block -> (host node id, serial, hb) of the twin a skipped relink would
         # have linked
         self.verify: dict | None = None
@@ -933,7 +936,10 @@ class NativeHostTier:
             self._changed("add" if new_entry else "any", he)
         assert all(u <= self.cap_units for u in self.used), (self.used, self.cap_units)
         if pairs or state is not None:
-            self.io.host_spill(self.group, pairs, state)
+            if cause in self.defer_causes:  # plans 126 / 172: as HostTier.spill (j784's tier deferred none)
+                self.io.host_spill(self.group, pairs, state, defer=True)
+            else:
+                self.io.host_spill(self.group, pairs, state)
         if dups:
             sid = cen.sample()
             if sid is not None:
@@ -1717,8 +1723,9 @@ class RecIO:
         if own is not None:
             self.own = own
 
-    def host_spill(self, group, pairs, state=None):
-        self.calls.append(("spill", group, [tuple(p) for p in pairs], None if state is None else tuple(state)))
+    def host_spill(self, group, pairs, state=None, defer=False):
+        self.calls.append(("spill", group, [tuple(p) for p in pairs], None if state is None else tuple(state))
+                          + (("defer",) if defer else ()))
 
     def host_free(self, group, hbs, hss):
         self.calls.append(("free", group, list(hbs), list(hss)))
@@ -1768,14 +1775,15 @@ ALLOC_CALLS = ("incref", "decref", "trie_hold", "trie_release")
 
 def differential(seed: int, ops: int, lib=None, shards: int = 2, check_every: int = 1, census: bool = True,
                  prune: bool | None = None, log: bool | None = None, cap_units: int | None = None,
-                 blocks_per_shard: int | None = None, relink: bool = False) -> dict:
+                 blocks_per_shard: int | None = None, relink: bool = False, defer: bool = False) -> dict:
     """Drive a Python PrefixCache + HostTier and the native pair in lockstep through `ops` seeded random
     scheduler-like operations (module docstring) and raise Mismatch on the first difference: the per-operation
     checks after every operation, the full structural dumps every `check_every` operations (0: only at the end)
     and at the end, then a complete drain of both. Every random choice is drawn once, before the two sides run.
     relink (plan 167): both tries relink (relink_on, a seeded verify period); each request's snapshots pass its own
-    entries (agentx_scheduler's Seq.src: its device restore's, then its snapshots'). Returns counts of what was
-    exercised."""
+    entries (agentx_scheduler's Seq.src: its device restore's, then its snapshots'). defer (plans 126 / 172): both
+    tiers take the same seeded defer_causes (the P/D prefill scheduler's), so the io calls compare each spill's
+    deferral flag (j784's native tier spilled without it). Returns counts of what was exercised."""
     lib = lib or load(fallback=False)
     rng = random.Random(seed)
     S = shards
@@ -1827,6 +1835,10 @@ def differential(seed: int, ops: int, lib=None, shards: int = 2, check_every: in
         vev = rng.choice((0, 1, 2, 3, 5))
         for side in sides:
             side.tr.relink_on(vev)
+    if defer:  # plans 126 / 172 (drawn only with it, as relink)
+        causes = rng.choice((frozenset(), frozenset(("proactive",)), frozenset(("proactive", "evict"))))
+        for side in sides:
+            side.h.defer_causes = causes
     if type(P.tr) is not PC.PrefixCache or type(P.h) is not PC.HostTier:
         raise Mismatch(f"the reference tiers are {type(P.tr).__name__} / {type(P.h).__name__}")
     words = 5
@@ -1856,6 +1868,8 @@ def differential(seed: int, ops: int, lib=None, shards: int = 2, check_every: in
             P.calls[name].clear()
             N.calls[name].clear()
         cmp(f"{what}: io calls", P.io.calls, N.io.calls)
+        if defer:
+            seen["deferred_spills"] += sum(c[0] == "spill" and c[-1] == "defer" for c in P.io.calls)
         P.io.calls.clear()
         N.io.calls.clear()
         cmp(f"{what}: freed slots", P.freed, N.freed)

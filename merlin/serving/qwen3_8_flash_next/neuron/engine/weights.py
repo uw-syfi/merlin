@@ -287,8 +287,13 @@ def load_rank_weights(ecfg, rank: int, device, log=print, placement_file: str | 
     P = TEXT_PREFIX
     t0 = time.time()
     tp, t = ecfg.tp, rank % ecfg.tp
-    head = head_ops.shard_head_weights(
-        {"embed": ck.get(f"{P}embed_tokens.weight"), "lm_head": ck.get("lm_head.weight")}, t, tp)
+    hw = {"embed": ck.get(f"{P}embed_tokens.weight"), "lm_head": ck.get("lm_head.weight")}
+    head = head_ops.shard_head_weights(hw, t, tp)
+    if getattr(ecfg, "lm_head_world", "0") != "0" and hw["lm_head"] is not None:
+        # plan 151: this rank's world vocab slice (V / world rows, pre-transposed; 39.7 MB at world 32), next to the
+        # TP slice (the verify head's)
+        head.update(head_ops.shard_head_world(hw["lm_head"], rank, ecfg.world))
+    del hw
     if ecfg.impls.get("lm_head_argmax") == "nki_wt" and "lm_head" in head:  # the NKI lm_head + top-k read lm_head_t
         head["lm_head_t"] = lm_head_ops.prepare_weight_t(head.pop("lm_head"))
     out = {"cfg": cfg, "format": fmt, "head": _dev(head, device), "layers": {}}
