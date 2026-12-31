@@ -51,6 +51,7 @@ def stub(monkeypatch):
     monkeypatch.setattr(kda, "_FUSED_K_IP", _Rec("ip", seen))
     monkeypatch.setattr(kda, "_FUSED_K_IP_N", _Rec("ip_n", seen))
     monkeypatch.setattr(kda, "_FUSED_K_IP_Q", _Rec("ip_q", seen))
+    monkeypatch.setattr(kda, "_FUSED_K_IP_QBF", _Rec("ip_q_bf", seen))
     monkeypatch.setattr(kda, "_FUSED_K_IP_PAIR", _Rec("ip_q_pair", seen, chain=True))
     monkeypatch.setattr(kda, "_FUSED_K_IP_QUAD", _Rec("ip_q_quad", seen, chain=True))
     monkeypatch.setattr(kda, "decode_fused_args", lambda x, w, c, s, sl, clamped=False: (
@@ -205,3 +206,45 @@ def test_engine_site_passes_preclamped_slots(monkeypatch, kslots, checked):
                                hc=(torch.zeros(B, 16), "cf"), kslots=ks)
     assert y.shape == (B, 4) and cf == "cf"
     assert seen == ([("chain", 4, {"slots_clamped": checked})] if kslots else [("ip", {"slots_clamped": checked})])
+
+
+def test_bf16_is_opt_in():
+    """Issue 18: the bf16-recurrence kernel is not bitwise, so it is off unless GLM_KDA_DECODE_BF16_MIN_B is set."""
+    import os
+    if "GLM_KDA_DECODE_BF16_MIN_B" not in os.environ:
+        assert kda.DECODE_BF16_MIN_B == 0
+        assert kda.served_ip_kernel_name(16) == "ip_q" and kda.served_ip_kernel_name(32) == "ip_q"
+        assert kda.in_place_tol(16) is kda.DECODE_IN_PLACE_TOL
+
+
+@pytest.mark.parametrize("B,name", [(4, "ip_n"), (8, "ip_n"), (12, "ip_q"), (16, "ip_q_bf"), (32, "ip_q_bf"),
+                                    (None, "ip_q")])
+def test_bf16_opt_in_dispatch_and_tolerance(B, name, monkeypatch):
+    monkeypatch.setattr(kda, "DECODE_BF16_MIN_B", 16)
+    assert kda.served_ip_kernel_name(B) == name
+    bf = name == "ip_q_bf"
+    assert kda.in_place_tol(B) is (kda.DECODE_IN_PLACE_TOL_BF16 if bf else kda.DECODE_IN_PLACE_TOL)
+    tb, t32 = kda.DECODE_IN_PLACE_TOL_BF16, kda.DECODE_IN_PLACE_TOL
+    assert tb["ssm"] > t32["ssm"] and tb["partial"] > t32["partial"]
+
+
+def test_bf16_opt_in_in_place_call(stub, monkeypatch):
+    monkeypatch.setattr(kda, "DECODE_BF16_MIN_B", 16)
+    conv, ssm = torch.zeros(40, 4), torch.zeros(40, 4)
+    for B in (8, 16, 32):
+        kda.kda_decode_in_place(torch.zeros(B, 4), {}, conv, ssm, torch.arange(B, dtype=torch.int32))
+    assert [(t, b) for t, b, _, _ in stub] == [("ip_n", 8), ("ip_q_bf", 16), ("ip_q_bf", 32)]
+
+
+def test_bf16_kernel_is_ip_q_plus_f():
+    """The opt-in kernel is ip_q's letters + F, built at import time; F is off in chain mode (the chains stay fp32);
+    its bf16 tiles are in the SBUF plan; ONEZERO (bitwise) is on."""
+    import inspect
+    from merlin.serving.glm5_flash.neuron.ops import kda_decode_fused_nki as KF
+    assert "F" in KF.Q_LETTERS and KF.ONEZERO is True
+    assert 'stage="B", q="TCGF"' in inspect.getsource(KF.kda_decode_fused_tkg_ip_q_bf)
+    assert 'RB = bf16 if ("F" in q and not pair) else f32' in inspect.getsource(KF._fused_decode)
+    assert kda.ip_kernel("ip_q_bf") is kda._FUSED_K_IP_QBF
+    p32, pbf = KF.sbuf_plan(16, stage="B", q="TCG"), KF.sbuf_plan(16, stage="B", q="TCGF")
+    assert pbf["KB"] * 2 == p32["KB"] and pbf["URB"] * 2 == p32["URB"] and pbf["MS"] * 2 == p32["MS"]
+    assert pbf["SBb"] == KF.state_rows(16, "B") * (KF.HP_MAX) * KF.D * 2

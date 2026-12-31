@@ -861,6 +861,15 @@ DECODE_IP_SMALL_B_KERNEL = "ip_n"  # (ip_q's HWDGE o_proj^T loads cost SP / ACT 
 #                         4 / 8 98.8 / 106.8 / 118.8 us vs ip 107.5 / 115.7 / 121.4 vs ip_q 107.0 / - / 127.7 (B 16:
 #                         153.7 vs ip_q 154.7 here, but j22 measured ip 14.9 us behind ip_q at 16: the switch stays at
 #                         8); DECODE_IP_SMALL_B 0 = always "ip_q"
+DECODE_BF16_MIN_B = int(os.environ.get("GLM_KDA_DECODE_BF16_MIN_B", "0"))  # issue 18 (opt-in, not bitwise): at
+#                         B >= this (> 0) `kda_decode_in_place` serves "ip_q_bf" (ip_q with the recurrence's matmul
+#                         operands in bf16, `kda_decode_fused_tkg_ip_q_bf`) instead of "ip_q"; 0 (default) = never.
+#                         Suggested 16. Device (one LNC2 core, synthetic shard): B 16 / 32 140.9 / 297.6 us vs ip_q
+#                         151.5 / 323.9; vs ip_q partial rel ~3e-3, state rel ~9e-4 / 2.3e-3 (inputs x1 / x10)
+DECODE_IN_PLACE_TOL_BF16 = {"ssm": 6e-3, "partial": 1e-2}  # issue 18: the self-test's in-place bound of "ip_q_bf" vs
+#                         the fp32 copy region; ~3x the device errors vs ip_q (synthetic shard, B 16 / 32, 32 chained
+#                         steps; inputs x1: state rel <= 8.8e-4, partial rel <= 3.1e-3; x10, the self-test's scale:
+#                         state rel <= 2.3e-3, partial rel <= 3.2e-3)
 DECODE_IN_PLACE_TOL = {"ssm": 5e-8, "partial": 4e-4}  # plan 8 stage B (TensorE operand roles swapped): the
 #                         self-test's in-place vs copy region bound (batch slots' state, partial; yin, the conv pool and
 #                         the untouched slots stay bitwise); None = bitwise (stage A / plan 20: the same instructions)
@@ -882,7 +891,15 @@ def served_ip_kernel_name(B=None) -> str:
     explicit probe arm or "ip" is served as named."""
     if DECODE_IP_KERNEL == "ip_q" and B is not None and DECODE_IP_SMALL_B and B <= DECODE_IP_SMALL_B:
         return DECODE_IP_SMALL_B_KERNEL
+    if DECODE_IP_KERNEL == "ip_q" and B is not None and DECODE_BF16_MIN_B and B >= DECODE_BF16_MIN_B:
+        return "ip_q_bf"  # issue 18 (opt-in): bf16 recurrence matmuls
     return DECODE_IP_KERNEL
+
+
+def in_place_tol(B=None):
+    """Issue 18: the self-test's in-place vs copy region bound for the kernel served at B: DECODE_IN_PLACE_TOL_BF16
+    for "ip_q_bf" (bf16 recurrence matmuls), else DECODE_IN_PLACE_TOL."""
+    return DECODE_IN_PLACE_TOL_BF16 if served_ip_kernel_name(B) == "ip_q_bf" else DECODE_IN_PLACE_TOL
 
 
 def decode_kernel_args(yin, w, conv_pool, ssm_pool, slots):
@@ -1021,6 +1038,7 @@ _FUSED_K_IP_P20 = _make_fused_decode_kernel_ip_p20()  # plan 8: plan 20's in-pla
 _FUSED_K_IP_A = _make_fused_decode_kernel_ip_p20("kda_decode_fused_tkg_ip_a")  # plan 8: stage A, retained (bitwise)
 _FUSED_K_IP_Q = _make_fused_decode_kernel_ip_p20("kda_decode_fused_tkg_ip_q")  # plan 7 (gpu): queue re-plan
 _FUSED_K_IP_ARMS = {}  # plan 7 (gpu): the probe's arms (`kda_decode_fused_tkg_ip_q_*`), built on first use
+_FUSED_K_IP_QBF = _make_fused_decode_kernel_ip_p20("kda_decode_fused_tkg_ip_q_bf")  # issue 18: the opt-in bf16 kernel
 _FUSED_K_IP_N = _make_fused_decode_kernel_ip_p20("kda_decode_fused_tkg_ip_n")  # issue 18: the small-B kernel (built
 #                         at import time: defining an nki.jit kernel while dynamo traces fails)
 
@@ -1035,6 +1053,8 @@ def ip_kernel(name: str):
         return _FUSED_K_IP_Q
     if name == "ip_n":
         return _FUSED_K_IP_N
+    if name == "ip_q_bf":
+        return _FUSED_K_IP_QBF
     if not name.startswith("ip_q_"):
         raise ValueError(f"no in-place decode kernel {name!r}")
     if name not in _FUSED_K_IP_ARMS:

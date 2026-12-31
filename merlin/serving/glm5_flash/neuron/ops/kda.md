@@ -1239,6 +1239,66 @@ mixed tradeoff on silicon (issue 18 comment: 16 us slower at B 8, 38 us faster a
   ACT 119.7 vs 119.8), and fewer, larger partial stores lose (per 4 / 8 chunks: 119.6 / 121.3 vs 118.8). Not kept.
   (Stage B does not compile for B = 1 with this host's compiler (verifier: checkMatmultOutputs), before and after the
   issue's changes.)
+- **Decode, the recurrence under the weight stream (measured loss, not kept).** NTFF (ip_n B 8 / ip_q B 16): TensorE
+  is idle ~31 / ~46 us of the 59 / 69 us in-projection, VectorE ~44 / ~57 us. Probe (letter "H", not kept): heads
+  0, 1's conv, norms and stage B recurrence (`recurrence_b` over a head range, two
+  heads per S-moving matmul / outer product on local quadrants) right after their last tile (tile 7 of 14), heads 2,
+  3's after the last tile, rows' states resident (B <= 16), not the chains. Bitwise stage B (outputs and both pools
+  over 4 steps), but B 8: 141.8 us (stage B + N 118.7), B 16: 196.5 (ip_q 154.7); with the remaining tiles emitted
+  between half A's rows (TensorE runs in program order, so they otherwise wait for the whole half): 131.9 / 183.6.
+  Why: a stage B row costs about the same with 2 heads as with 4 (the half's recurrence took 23-26 us vs 28 for all
+  four at B 8: the per-row chain mm1 -> u / o adds -> outer product -> state update is instruction latency, not
+  columns), so the second half adds almost a full recurrence after the in-projection; the half's GpSimd work (KB
+  masks) also pushes the SWDGE triggers of the o_proj^T loads (85-126 us vs 77-89). Splitting the recurrence's
+  per-row chain itself (fewer instructions per row) comes before any overlap.
+- **Decode, fewer instructions per recurrence row (measured losses, not kept).** Stage B row (B 8 NTFF, per core):
+  TensorE one mm1, one o_acc and one outer-product fp32 matmul (N = 512 moving columns, ~0.6 us each; the profile's
+  "TensorMatrix" rows), VectorE 4 diagonal-block u / o adds ([32, 128] from PSUM, 0.29 us each: a VectorE op costs
+  ~0.15 us + ~1-1.5 ns per element per partition, whatever the partition count) and 4 state updates ([128, 128]
+  scalar_tensor_tensor, 0.34 us). Both engines are near busy through the recurrence. Probes (all bitwise stage B,
+  outputs and both pools over 4 steps):
+  - u / o rows of every head in the same 128 columns (one [128, 128] add per row; mm1 as 4 accumulating matmuls with
+    the stationary masked to each head's quadrant, the outer product as 4 K = 32 matmuls, o_acc at N = 128, one o
+    transpose): VectorE adds 18.3 -> 4.6 us, but every fp32 matmul costs ~0.29 us of weight load whatever N, so 9
+    matmuls per row instead of 3: B 8 142.2 us (stage B + N 118.9), B 16 182.4 (ip_q 154.8).
+  - mm1 as one matmul plus an identity matmul accumulating the block-diagonal additive terms in its PSUM, the 4
+    diagonal blocks copied by ScalarE (exact): VectorE free of the adds, TensorE +1 N = 512 matmul per row: B 8 126.8,
+    B 16 162.0.
+  - O_SEL "vec" (the o rows by VectorE masked ops, no o_acc matmul): B 8 133.4, B 16 171.1 (j22: 187.0 vs 164.7).
+  - Bounds (results wrong, timing only; one class of work removed from every row): 3 of 4 u / o adds: B 8 -4.7 us, B 16
+    -8.4; every o_acc matmul but each group's first: B 8 +8.5, B 16 -10.3; 3 of 4 state updates: B 8 +4.3; adds and
+    updates: B 8 +2.8. The kernel time does not follow the recurrence's instruction count (the compiler's schedule of
+    the state writes, the o_proj^T loads and the tail moves with it): at most ~4 % at B 8 / ~6 % at B 16 is available
+    from the per-row ops, and each alternative above puts more on TensorE or ScalarE than it takes off VectorE. A
+    cheaper per-row chain needs fewer fp32 PE columns (e.g. a single-pass reduced-precision matmul: not bitwise, a
+    precision decision) rather than a re-split of the same work.
+- **Decode, the 0 / 1 stationaries (kept: `kda_decode_fused_nki.ONEZERO`).** The l2norm / q.k / RMSNorm sums' `ones`
+  and o_acc's SELD are flagged `is_stationary_onezero` (fewer fp32 PE passes). Bitwise on device (outputs and both pools
+  over 4 chained steps), us before -> after: ip_n B 2 98.5 -> 98.3, B 8 119.1 -> 117.6; ip_q B 16 154.8 -> 151.6, B
+  32 323.6 -> 323.5; quad B 4 (ip_b) 114.8 -> 114.7, B 16 (ip_q) 185.7 -> 182.6; pair B 4 (ip_b) 110.4 -> 111.5.
+- **Decode, single-pass reduced-precision recurrence matmuls (bf16: opt-in, its own self-test bound).**
+  - tfloat32 (`.view(nl.tfloat32)` of the fp32 operands): this host's compiler rejects it in MLIR verification
+    ("'nisa.matmul' op 'stationary' must be a float type, got '!nisa.float32r'"), though the NKI front end accepts it.
+  - bf16 (mm1's m and a per-row ScalarE bf16 copy of the state; the u / o rows, the k rows and SELD written bf16;
+    the state update stays fp32 over the fp32 PSUM). Relative to the fp32 kernel (L2 / max): partial 3.1e-3 / 2.8e-3,
+    state 8.5e-4 / 3.8e-3 at B 16, the same after 32 chained steps (no growth: the gates decay it). The self-test's
+    `KDA_DEC_LIMITS` (state rel <= 1e-4, partial rel <= 1.5e-3, vs the compiled torch block) fail by ~8x / ~2x.
+    Speed: B 8 122.3 us (onezero too: 121.1) vs 118.8; B 16 140.1 (141.2) vs 154.8 (-9.5 %). bf16 only on the outer
+    product and o_acc (mm1 fp32, no state copy): same errors, B 8 124.3.
+  - Opt-in (`GLM_KDA_DECODE_BF16_MIN_B=16`; default 0 = off, as for every output-changing kernel since the tkg2_bd
+    revert): letter F (`kda_decode_fused_nki.Q_LETTERS`), kernel `kda_decode_fused_tkg_ip_q_bf` (ip_q + F, built at
+    import as `kda._FUSED_K_IP_QBF`), served by `kda.served_ip_kernel_name` at B >= `kda.DECODE_BF16_MIN_B`; B <= 8
+    stays ip_n, the chain kernels stay fp32 (F is off in chain mode). Device vs ip_q (both with ONEZERO), 32 chained
+    steps: inputs x1 B 16 / 32 140.9 / 297.6 us vs 151.5 / 323.9 (-7.0 / -8.1 %), partial rel 3.1e-3, state rel
+    8.8e-4; inputs x10 (the self-test's KDA_DEC_SCALE) 140.8 / 297.7 vs 151.8 / 324.0, partial rel 3.2e-3, state rel
+    2.3e-3; conv pool and yin bitwise. The self-test's in-place check (`kda_decode_in_place`, served kernel vs the fp32
+    copy region) uses `kda.in_place_tol(B)`: `DECODE_IN_PLACE_TOL_BF16` (state rel 6e-3, partial rel 1e-2, ~3x the
+    measured) for ip_q_bf, DECODE_IN_PLACE_TOL otherwise; `kda_decode_vs_torch` (the fp32 copy region vs torch,
+    KDA_DEC_LIMITS) is unchanged. Real weights (layer 4, rank 0 of the checkpoint, `block_inputs` rows, 8 chained
+    steps, vs ip_q): partial rel 3.6-3.8e-3 (max rel <= 4.5e-3), state rel 2.1e-4 / 5.5e-4 (inputs x1 / x10, max rel
+    <= 1.9e-3), B 16 / 32 140.4 / 298.4 us vs 151.1 / 324.3: inside DECODE_IN_PLACE_TOL_BF16 (~2.6x margin on the
+    partial). The served model's outputs (the 8k1k isolation probe that caught tkg2_bd) decide whether it can be
+    served by default; this host cannot run the engine.
 - **Prefill (item 4).** `kda_prefill_tkg2_bd` (impl `"nki2_bd"`, not served: see above), bitwise plan 5's tkg2 (z and the state) on device:
   T 2048 / 4096 / 8192 1213.1 / 2387.9 / 4786.4 us vs tkg2_vs 1335.8 / 2636.3 / 5250.2 vs tkg2 1384.5 / 2683.0 / 5479.4
   (-12.4 / -11.0 / -12.6 % vs tkg2). Two changes:
