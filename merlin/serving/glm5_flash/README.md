@@ -23,6 +23,14 @@ Self-contained AWS Trainium2 (`trn2.48xlarge`) serving stack for **GLM-5.3-Flash
   - **Cross-group prefill coalescing** (`coalesce=(G, H)`) for colocated throughput profiles (`AGENTX_C22`, `AGENTX_UC_C32_COLO`) and **decode priority with a deferral cap** (`decode_priority`) for low-latency C1 profiles (`AGENTX_C1`).
   - **Fused CP-8 DSA decode sites** (`dsa_cp_fuse`, `neuron/ops/dsa.md` "CP decode site fusion") on the C1 profiles (`AGENTX_C1`, `AGENTX_UC_C1`, level 2) and on the P/D decode pool's multi-request verify blocks (level 3).
 
+## AgentX Results (8P:8D, 16 chips)
+
+| Profile | Decode pool | tok/s/chip | tok/$ | P90 tok/s/user | TTFT p50 / p90 |
+|---|---|---:|---:|---:|---:|
+| `AGENTX_UC_C64` | MTP `k=2`, 8 seats / DP group | **9,151.5** | **56.8M** | **40.3** | 14.0 / 30.2 s |
+
+Measured over the 3,600 s uncapped AgentX workload at $0.58/chip-hour (P90 interactivity = `1000 / p90 TPOT`). See [`docs/KNOWN_DEAD_ENDS.md`](docs/KNOWN_DEAD_ENDS.md) for trade-off analysis and explored alternatives.
+
 ## Layout
 
 ```text
