@@ -315,7 +315,9 @@ class ReplicaScheduler:
                                      snap_bytes=int(prefix.get("snap_bytes", 0)),
                                      xmove=bool(prefix.get("xmove", False)),  # (issue 19: sim-only)
                                      memo=bool(prefix.get("memo", True)),  # (issue 14: default on)
-                                     host_pool_bytes=prefix.get("host_pool_bytes"))  # (plan 44: None, off)
+                                     host_pool_bytes=prefix.get("host_pool_bytes"),  # (plan 44: None, off)
+                                     host_node_bytes=prefix.get("host_node_bytes"),  # (c64 plan 17: None, off)
+                                     host_nodes=prefix.get("host_nodes", ()))
             self.space = self.cache.free  # (the cache owns the free lists)
             self.take_snapshots = bool(prefix.get("snapshots", True))
         self.syn = None
@@ -446,8 +448,7 @@ class ReplicaScheduler:
             s.pos = s.cached = d.r
             S = safe_point(s.safe, s.pre, self.cache.align)
             s.snap_at = S if S > d.r and self.take_snapshots else 0
-            for op in d.ops:  # the restore's KDA slot: the request's own (its prefill writes KDA slot j 0)
-                self.ops[g].append(op if op[0] not in ("restore", "fill_snap", "ximport_snap") else (op[0], op[1], self.e.kslot(s.slot, 0)))
+            self._admit_ops(s, d.ops)
             self.groups[g].append(s)
             self.admit_log.append((s.rid, s.cached, g))
             if self.on_admit is not None:
@@ -457,6 +458,12 @@ class ReplicaScheduler:
         if placed:
             self.stats.waves += 1
             self.stats.wave_rows_total += placed
+
+    def _admit_ops(self, s: Seq, ops: list) -> None:
+        """Queue an admission's own ops (the restore's KDA slot: the request's own, its prefill writes KDA slot j 0)."""
+        for op in ops:
+            self.ops[s.group].append(op if op[0] not in ("restore", "fill_snap", "ximport_snap") else
+                                     (op[0], op[1], self.e.kslot(s.slot, 0)))
 
     def _cache_ops(self) -> None:
         """Plan 2 (host tier): the ops the cache queued while dropping entries (spills, host frees), in order."""
@@ -526,8 +533,13 @@ class ReplicaScheduler:
     def prefill_pending(self) -> bool:
         """An admitted request has a chunk to prefill that may run now (the worker stops pipelining decode:
         alternation); plan 5: False while the coalescing hold keeps every pending chunk back."""
-        pre = [[s for s in grp if s.pos < s.pre] for grp in self.groups]
+        pre = [self._pending(grp) for grp in self.groups]
         return any(pre) and not self._hold(pre, self._decoding())
+
+    def _pending(self, grp: list) -> list:
+        """The admitted requests of one group with a chunk that may run now (glm-agentx-uc-c64 plan 10: the prefill pool's
+        scheduler leaves out a request whose host-tier reload has not landed)."""
+        return [s for s in grp if s.pos < s.pre]
 
     def _decoding(self) -> bool:
         return self.continuous and not self.pd_prefill and any(s.pos >= s.pre and not s.done for grp in self.groups
@@ -644,7 +656,7 @@ class ReplicaScheduler:
         return self._take_ops(self._plan())
 
     def _plan(self) -> Plan | None:
-        pre = [[s for s in grp if s.pos < s.pre] for grp in self.groups]
+        pre = [self._pending(grp) for grp in self.groups]
         decoding = self._decoding()
         hold = self._hold(pre, decoding)  # plan 5: decode on while the pending chunks are held for coalescing
         if any(pre) and not (decoding and self.last_kind == "prefill") and not hold and not self.deferring():

@@ -34,7 +34,7 @@ from pathlib import Path
 
 import pytest
 
-from merlin.serving.glm5_flash.service import pd_roles, pd_router, pd_sched, pd_xfer, selftest, selftest_pd
+from merlin.serving.glm5_flash.service import pd_roles, pd_router, pd_sched, pd_xfer, selftest, selftest_pd, worker
 from merlin.serving.glm5_flash.service import settings as S
 from merlin.serving.glm5_flash.service.scheduler import ReplicaScheduler, arena_span
 
@@ -84,7 +84,7 @@ def test_two_pool_profile_beside_the_colocated_one():
 
 
 def test_pd_selftest_codes_follow_every_other_code():
-    from merlin.serving.glm5_flash.service import frontend, worker
+    from merlin.serving.glm5_flash.service import frontend
 
     codes = [selftest.exit_code(selftest_pd.TEST, k) for k in selftest.KINDS]
     assert codes == [123, 124, 125] and [selftest.describe(c) for c in codes] == [
@@ -169,9 +169,9 @@ def test_slice_counters_name_their_request():
         ar.close()
 
 
-def _shell(seed: int, cp: int = 2, t: int = 1, slots: int = 5):
+def _shell(seed: int, cp: int = 2, t: int = 1, slots: int = 5, pages: int = 8):
     """A CPU Engine over random pools (plan 12's test_engine_handoff_lists layout: KDA, DSA, KDA layers and the MTP
-    layer; 8 physical pages), its hand-off regions eager, as TP rank t of a CP-cp arena."""
+    layer; `pages` physical pages), its hand-off regions eager, as TP rank t of a CP-cp arena."""
     import torch
 
     from merlin.serving.glm5_flash.neuron.engine import engine as E
@@ -184,13 +184,13 @@ def _shell(seed: int, cp: int = 2, t: int = 1, slots: int = 5):
 
     eng = object.__new__(E.Engine)
     eng.layers = [0, 1, 2]
-    eng.lat, eng.pk, eng.ik, eng.ig = {1: r(8 * G, 512)}, {1: r(8 * Q, 128)}, {1: r(slots, dsa.RING, 128)}, {
+    eng.lat, eng.pk, eng.ik, eng.ig = {1: r(pages * G, 512)}, {1: r(pages * Q, 128)}, {1: r(slots, dsa.RING, 128)}, {
         1: r(slots, dsa.RING, 128)}
-    eng.mpools = (r(8 * G, 512), r(slots, dsa.RING, 128), r(slots, dsa.RING, 128), r(8 * Q, 128))
+    eng.mpools = (r(pages * G, 512), r(slots, dsa.RING, 128), r(slots, dsa.RING, 128), r(pages * Q, 128))
     eng.conv = {L: r(slots + 2, 3, 3072) for L in (0, 2)}
     eng.ssm = {L: r(slots + 2, 8, 128, 128, dt=torch.float32) for L in (0, 2)}
     eng.dev, eng._fn, eng.cp, eng.tp_rank = torch.device("cpu"), {}, cp, t
-    eng.ecfg = dataclasses.make_dataclass("C", ["arena_tokens", "arena_cp", "tp", "slots"])(8 * G, cp, cp, slots)
+    eng.ecfg = dataclasses.make_dataclass("C", ["arena_tokens", "arena_cp", "tp", "slots"])(pages * G, cp, cp, slots)
     eng.handoff()._compile = lambda name, fn: fn
     return eng
 
@@ -636,8 +636,6 @@ class _Pool:
     worker's order (after_step: cached, reports, tok; after_events: cached, reports, freed)."""
 
     def __init__(self, index, role, name, world=4, tp=1, mtp=3, arenas=None, sink=None):
-        from merlin.serving.glm5_flash.service import worker
-
         self.index, self.role, self.name = index, role, name
         self.ranks = [_Rank(role, name, world, tp, mtp, r, arenas, sink) for r in range(world)]
         self.ready, self.cores = True, list(range(index * world, (index + 1) * world))
@@ -673,8 +671,8 @@ class _Pool:
             else:
                 plan = s.plan()
                 if plan is not None:
-                    if plan.ops:
-                        eng.run_ops(plan.ops)
+                    if plan.ops:  # (c64 plan 10: on the threaded host tier where the pool has one)
+                        (getattr(r.xfer, "host", None) or eng).run_ops(plan.ops)
                     h = eng.prefill_launch(plan.items) if plan.kind == "prefill" else eng.spec_launch(plan) \
                         if plan.kind == "spec" else eng.decode_launch(plan.items)
             nxt = None
@@ -1127,6 +1125,13 @@ def test_service_three_turn_session_equals_the_colocated_service(tmp_path, monke
     # the colocated replica has none; the evaluator writes final_state as strict JSON
     xp, xd = (rep.get("xfer") or {} for rep in state["replicas"])
     assert {"exports", "export_waves", "export_ahead_dropped", "export_drop_wait_s", "export_drop_pump_s"} <= set(xp)
+    # c64 plan 10: the prefill pool's step loop by phase (serve; the decode pool runs serve_spec, without the clock)
+    ph = state["replicas"][0]["phases"]
+    assert set(ph["s"]) == set(ph["n"]) == set(worker.PhaseClock.PHASES) and "phases" not in state["replicas"][1]
+    # (the last report is sent inside its iteration's "events", before that lap)
+    assert ph["n"]["launch"] == ph["n"]["pump"] == ph["n"]["events"] + 1 and ph["n"]["collect"] == ph["n"]["apply"] > 0
+    assert ph["n"]["exchange"] == ph["n"]["ops"] == ph["n"]["collect"] and ph["s"]["collect"] > 0
+    assert {"event_ops", "event_ops_s"} <= set(xp)
     assert {"imports", "import_wait_s"} <= set(xd) and not any("xfer" in rep for rep in state_colo["replicas"])
     json.dumps(state, allow_nan=False)
     assert [(t, f) for t, f, _ in res_pd] == [(t, f) for t, f, _ in res_colo]

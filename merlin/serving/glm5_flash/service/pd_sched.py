@@ -135,8 +135,34 @@ class Reservation(NamedTuple):
 
 
 def pool_options(role: str | None, prof) -> dict:
-    """A pool scheduler's own options from its engine profile (worker.serve): the decode pool's admission rule."""
+    """A pool scheduler's own options from its engine profile (worker.serve): the decode pool's admission rule, the
+    prefill pool's threaded host tier (glm-agentx-uc-c64 plan 10)."""
+    if role == "prefill" and prof.host_threads:
+        return {"host_waves": True}
     return {"admit": prof.decode_admit} if role == "decode" else {}
+
+
+FILL_WAVE_CHUNKS = 10  # c64 plan 10: host chunks per fill wave (prefix_cache.HOST_PAGES 2: 20 pages per rank, 0.5 GiB)
+
+
+def fill_waves(ops: list, kda_slot: int) -> list[tuple]:
+    """c64 plan 10: a host hit's ops (prefix_cache: its "fill"s, then its "fill_snap") as waves [(((chunk, logical pages),
+    ...), KDA slot or None)]: FILL_WAVE_CHUNKS chunks each, the KDA state in the last. The number of waves depends on the
+    reused length alone."""
+    assert ops and ops[-1][0] == "fill_snap" and all(op[0] == "fill" for op in ops[:-1]), ops
+    ch = [(op[2], op[3]) for op in ops[:-1]]
+    parts = [tuple(ch[i:i + FILL_WAVE_CHUNKS]) for i in range(0, len(ch), FILL_WAVE_CHUNKS)]
+    return [(p, kda_slot if i == len(parts) - 1 else None) for i, p in enumerate(parts)]
+
+
+class _Fill:
+    """c64 plan 10: one admitted host hit whose reload has not landed."""
+
+    __slots__ = ("rid", "group", "waves", "issued", "flying")
+
+    def __init__(self, rid: int, group: int, waves: list):
+        self.rid, self.group, self.waves = rid, group, waves
+        self.issued, self.flying = 0, False  # waves issued so far; the last of them not landed yet
 
 
 def _cut(space: list, lo: int, hi: int) -> list:
@@ -184,12 +210,29 @@ class _Waits:
 class PrefillScheduler(ReplicaScheduler):
     """The prefill pool's scheduler (module docstring). export(seq, xfer, ops) -> None | bool: run ops (None: none),
     then the rank's hand-off of seq's state; False: it streams on until ("pd_export_done", rid). None (the default):
-    the caller moves the state (the simulator) and runs `take_ops` itself."""
+    the caller moves the state (the simulator) and runs `take_ops` itself.
+
+    host_waves (glm-agentx-uc-c64 plan 10; Profile.host_threads): the host tier's copies run on each rank's helper thread
+    (host_tier.HostTier) while prefill steps run. A host hit's ops become
+      ("fill_open", rid, hid)                 at its admission: the reload takes hold of host entry hid
+      ("fill_issue", rid, chunks, kda_slot)   one wave (`fill_waves`): its host -> staging copies start
+      ("fill_land", rid)                      the wave's copies joined, its scatters launched
+      ("fill_cancel", rid)                    the request was cancelled: the copies joined, nothing scattered
+    A step boundary (`plan`) lands each group's wave in flight and issues its next one, one wave in flight per group,
+    the group's reloads in admission order. So a w-wave reload issued at step n is prefilled from step n + w: a function
+    of scheduler state, the same on every rank and without clocks (a rank whose copy is late blocks in "fill_land"). Until
+    then the request is in no plan. When no group has a chunk to run, the boundary itself steps the waves until one has
+    (the copies are then waited for, as without host_waves)."""
 
     role = "prefill"
 
-    def __init__(self, ecfg, eos_ids, *, export=None, **kw):
+    def __init__(self, ecfg, eos_ids, *, export=None, host_waves: bool = False, **kw):
         super().__init__(ecfg, eos_ids, **kw)
+        self.host_waves = bool(host_waves)
+        self.fills: list[deque[_Fill]] = [deque() for _ in range(self.dp)]  # per group, in admission order
+        self.filling: dict[int, _Fill] = {}
+        if self.host_waves:
+            self.stats.fill_waves = self.stats.fill_sync_rounds = self.stats.fill_cancels = 0
         self.mtp = int(getattr(ecfg, "mtp_k", 0) or 0)
         self.export = export
         self.ready: dict[int, Seq] = {}  # rid -> prefilled request waiting for its hand-off (slot and extent held)
@@ -216,6 +259,42 @@ class PrefillScheduler(ReplicaScheduler):
             return None  # prefilled requests wait for their hand-off: no decode step / MTP iteration here
         return super()._plan()
 
+    # ------------------------------------------------------------------ c64 plan 10: the threaded host tier
+    def _pending(self, grp: list) -> list:
+        return [s for s in grp if s.pos < s.pre and s.rid not in self.filling]
+
+    def _admit_ops(self, s: Seq, ops: list) -> None:
+        if not self.host_waves or not ops or ops[0][0] != "fill":
+            return super()._admit_ops(s, ops)
+        f = self.filling[s.rid] = _Fill(s.rid, s.group, fill_waves(ops, self.e.kslot(s.slot, 0)))
+        self.fills[s.group].append(f)
+        self.ops[s.group].append(("fill_open", s.rid, ops[0][1]))
+
+    def _fill_round(self) -> None:
+        """Every group: land its wave in flight (a reload's last one makes its request pickable), issue its next."""
+        for g, q in enumerate(self.fills):
+            if q and q[0].flying:
+                f = q[0]
+                self.ops[g].append(("fill_land", f.rid))
+                f.flying = False
+                if f.issued == len(f.waves):
+                    q.popleft()
+                    del self.filling[f.rid]
+            if q:
+                f = q[0]
+                self.ops[g].append(("fill_issue", f.rid) + f.waves[f.issued])
+                f.issued += 1
+                f.flying = True
+                self.stats.fill_waves += 1
+
+    def plan(self):
+        if self.filling:
+            self._fill_round()
+            while self.filling and not any(self._pending(grp) for grp in self.groups):
+                self.stats.fill_sync_rounds += 1
+                self._fill_round()
+        return super().plan()
+
     def _admit(self) -> None:
         super()._admit()
         for grp in self.groups:  # after every step / event batch: the requests whose prefill is now done
@@ -229,6 +308,11 @@ class PrefillScheduler(ReplicaScheduler):
             s.cancelled = True  # (its export still reads the slot: completed at its "pd_export_done")
             return
         self.ready.pop(rid, None)
+        f = self.filling.pop(rid, None)
+        if f is not None:  # (before anything that reuses its extent or slot is queued)
+            self.fills[f.group].remove(f)
+            self.ops[f.group].append(("fill_cancel", rid))
+            self.stats.fill_cancels += 1
         super()._cancel(rid)
 
     # ------------------------------------------------------------------ the hand-off

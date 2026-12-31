@@ -160,6 +160,17 @@ class Profile:
     # all its ranks (`host_pool_bytes`; the LRU then drops the least recently used host entry of any group), with
     # host_tier_gb each group's cap per rank. None: each group's own host_tier_gb per rank (plan 2's rule).
     host_pool_gb: float | None = None
+    # glm-agentx-uc-c64 plan 2: GiB of MemAvailable that must stay free with host_pool_gb full. The tier is allocated as
+    # it fills, on a node without swap: without a check a short node starts and runs out mid-run (j26). Two checks, tier
+    # empty at both (`host_memory_check`), and a node without the room stops the start-up there:
+    # - host_reserve_gb: rank 0's, after its device self-test. It includes what the rest of the start-up allocates.
+    # - host_ready_gb (plan 17): the frontend's, when every pool is ready: what the client takes and the floor.
+    # None: no check.
+    host_reserve_gb: float | None = None
+    host_ready_gb: float | None = None
+    # plan 17: one host-tier budget per NUMA node, GiB of host DRAM for the DP groups whose ranks run on it
+    # (`host_node_budget`; host_pool_gb is then their sum). None: nothing bounds a node's share of the pool budget.
+    host_node_gb: float | None = None
     # glm-agentx-c22 plan 5: cross-group prefill coalescing (G, H) of a continuous profile (scheduler.py): while a
     # request decodes, a prefill step waits for >= G DP groups with a pending chunk or a chunk held H decode iterations.
     # H 0: off (the plain prefill / decode alternation).
@@ -234,6 +245,13 @@ class Profile:
     # glm-agentx-uc-c32 plan 42 step 3: a P/D prefill pool's late exchange (worker.serve; LATE_* below); on in the
     # AgentX P/D prefill profile only (`late_exchange()`)
     late_exchange: bool = False
+    # glm-agentx-uc-c64 plan 10: a P/D prefill pool's host-tier copies (spills, reloads) run on each rank's helper thread
+    # beside its prefill steps (pd_sched.PrefillScheduler `host_waves`, host_tier.HostTier); off: on the main thread,
+    # before the step (Engine.run_ops). The bytes, the tier and every decision of the prefix cache are the same.
+    host_threads: bool = False
+    # c64 plan 10: the least HBM (GiB) a rank may have free after warm-up: measured and logged on every rank at start-up,
+    # and a pool with a rank below it does not start (worker.check_free_hbm). None: not read.
+    min_free_hbm_gb: float | None = None
 
     def wave_capacity(self, dp: int, rows: int) -> int:
         """Requests that start a replica's wave at once (held adds >= this release it without the quiet window)."""
@@ -480,10 +498,36 @@ PROFILES["AGENTX_UC_C32_PD_D"] = replace(PROFILES["AGENTX_UC_C32_D"], name="AGEN
                                          decode_admit=AGENTX_UC_PD_D_ADMIT, moe_local=AGENTX_UC_PD_D_MOE_LOCAL)
 PROFILES["AGENTX_UC_C32_COLO"] = replace(PROFILES["AGENTX_UC_C32"], name="AGENTX_UC_C32_COLO")
 PROFILES["AGENTX_UC_C32"] = replace(PROFILES["AGENTX_UC_C32"], pd=("AGENTX_UC_C32_PD_P", "AGENTX_UC_C32_PD_D"))
-# glm-agentx-uc-c64 plan 7: C64's own prefill pool, C32's with the prefill MoE partial at M 8192 born BF16.
+# glm-agentx-uc-c64 plan 2: C64's own prefill pool, C32's with a larger host tier (C32: 512 GiB, 32 per rank as each
+# group's cap). Simulated at C64
+# (cal-008, 8 paired samples): the 512 GiB tier is full for the whole window; 1,024 GiB +3.14 +- 0.72% tok/s/chip.
+# Scheduling only: no kernel, shape or graph depends on it. (The pool's prefill MoE kernel is its own: plan 7.)
+# Plan 10: its host-tier copies run on the ranks' helper threads (host_threads), and it runs no late exchange (j3: no frame
+# in 7,641 of them).
+# Host memory, plan 17: 1,024 GiB did not fit. j26 (this tier at 1,024) was down to 114 GiB MemAvailable, page cache mostly
+# reclaimed, when the host stopped responding. The test of the full tier (j29, bench/host_tier_full.py) had 1,406 at ready:
+# less 768, what the ranks keep (below) and ~30 for the client, ~585 stays available. Not measured yet with host_buffers.
+# - A budget per NUMA node, half each: DP groups 0-1 run on node 1, 2-3 on node 0, and with the pool budget alone two
+#   groups could hold all of it (j3's split: 57 / 43%). A group's cap is its node's budget.
+# - Each rank also keeps up to HOST_KEEP_GB of freed tier memory (24 GiB on the host); both checks count it. The rest goes
+#   back to the host as entries are dropped (host_buffers.py; before it, a rank stayed at its group's largest share: j29).
+# - Reserves: j26 had 1,300 at rank 0's check and ~1,088 at ready. 400 after the self-test (~212 for the rest of the
+#   start-up, + the ready line's); 200 at ready.
+# The size is the next line alone: the node budgets, the cap, both checks and the device test follow from it.
+AGENTX_UC_C64_PD_P_HOST_POOL_GB = 768.0
+AGENTX_UC_C64_PD_P_HOST_NODE_GB = AGENTX_UC_C64_PD_P_HOST_POOL_GB / 2
+AGENTX_UC_C64_PD_P_HOST_CAP_GB = AGENTX_UC_C64_PD_P_HOST_NODE_GB / 8  # (TP 8: per rank)
+AGENTX_UC_C64_PD_P_HOST_RESERVE_GB = 400.0
+AGENTX_UC_C64_PD_P_HOST_READY_GB = 200.0
 PROFILES["AGENTX_UC_C64_PD_P"] = replace(PROFILES["AGENTX_UC_C32_PD_P"], name="AGENTX_UC_C64_PD_P",
+                                         host_tier_gb=AGENTX_UC_C64_PD_P_HOST_CAP_GB,
+                                         host_pool_gb=AGENTX_UC_C64_PD_P_HOST_POOL_GB,
+                                         host_node_gb=AGENTX_UC_C64_PD_P_HOST_NODE_GB,
+                                         host_reserve_gb=AGENTX_UC_C64_PD_P_HOST_RESERVE_GB,
+                                         host_ready_gb=AGENTX_UC_C64_PD_P_HOST_READY_GB,
                                          moe_prefill_m8192_bf16=True,  # plan 7
-                                         scan_cp_selftest=True)  # plan 11
+                                         scan_cp_selftest=True,  # plan 11
+                                         host_threads=True, late_exchange=False, min_free_hbm_gb=0.5)  # plan 10
 # glm-agentx-uc-c64 plan 5: C64's decode pool = C32's (AGENTX_UC_C32_PD_D) with its CP decode sites at level 4 (C32
 # plan 53: dsa_cp_site_r2_nki.cp_site_cc_r2_tkg, level 3's program re-pipelined; o bitwise level 3's, start-up self-test
 # cases dsa_cp_site_r2_b<B>_<C>) and the combine behind them as one NKI program (C32 plan 56:
@@ -721,6 +765,9 @@ def prefix_config(ecfg, prof: Profile | None = None) -> dict | None:
     pool = host_pool_bytes(ecfg, prof)
     if pool is not None:  # plan 44 (only on a profile with host_pool_gb: every other profile's config is unchanged)
         cfg["host_pool_bytes"] = pool
+    node = host_node_budget(ecfg, prof)
+    if node is not None:  # c64 plan 17 (only on a profile with host_node_gb)
+        cfg["host_node_bytes"], cfg["host_nodes"] = node
     return cfg
 
 
@@ -742,6 +789,65 @@ def host_pool_bytes(ecfg, prof: Profile | None = None) -> int | None:
     if prof.host_pool_gb is None or not host_tier_bytes(prof):
         return None
     return int(float(prof.host_pool_gb) * 2 ** 30) // (int(ecfg.world) // int(ecfg.pgroups))
+
+
+def host_node_budget(ecfg, prof: Profile | None = None) -> tuple[int, tuple[int, ...]] | None:
+    """glm-agentx-uc-c64 plan 17: (the prefix cache's budget per NUMA node in the cache's unit, each DP group's node), None:
+    off. The nodes are the P/D layout's table (pd_roles.group_node), the same on every rank; off that layout (the CPU
+    stub's small pools) a node budget has no meaning and only the pool's applies."""
+    prof = prof or profile()
+    if prof.host_node_gb is None or host_pool_bytes(ecfg, prof) is None:
+        return None
+    from . import pd_roles
+
+    tp = int(ecfg.world) // int(ecfg.pgroups)
+    nodes = tuple(pd_roles.group_node("prefill", g, int(ecfg.world), tp) for g in range(int(ecfg.pgroups)))
+    if None in nodes:
+        return None
+    return int(float(prof.host_node_gb) * 2 ** 30) // tp, nodes
+
+
+def mem_available_bytes(path: str = "/proc/meminfo") -> int:
+    """The node's MemAvailable in bytes."""
+    with open(path) as f:
+        for line in f:
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) * 1024
+    raise RuntimeError(f"no MemAvailable in {path}")
+
+
+HOST_KEEP_GB = 0.75  # plan 17: GiB of freed host-tier memory a prefill rank keeps for reuse (host_buffers.HostBuffers)
+HOST_NODE_SHARE = 0.375  # plan 17: a NUMA node must keep this share of a whole-host line (half would leave no slack)
+
+
+def host_memory_check(prof: Profile, available: int, nodes: dict | None = None, ready: bool = False) -> str | None:
+    """glm-agentx-uc-c64 plans 2 and 17: the start-up host-memory line of a profile with host_reserve_gb (None: not
+    checked). `available` (MemAvailable in bytes, the tier still empty) must hold host_pool_gb and what the ranks keep of
+    freed tier memory (HOST_KEEP_GB each, with host_threads), and leave the reserve:
+    host_reserve_gb, or host_ready_gb for the check of the ready service. With host_node_gb, each node of `nodes` ({node:
+    available bytes}, host_memory.node_available) must hold it and leave HOST_NODE_SHARE of the reserve. Returns the line
+    to log; raises RuntimeError with the largest budget that passes otherwise."""
+    reserve = prof.host_ready_gb if ready else prof.host_reserve_gb
+    if reserve is None or prof.host_pool_gb is None or not host_tier_bytes(prof):
+        return None
+    from .pd_roles import POOL_WORLD
+
+    kept = HOST_KEEP_GB * POOL_WORLD if prof.host_threads else 0.0  # (half of it on each node)
+    room = available / 2 ** 30 - reserve - kept
+    text = (f"host memory{' at ready' if ready else ''}: MemAvailable {available / 2 ** 30:.0f} GiB - reserve "
+            f"{reserve:.0f} - {kept:.0f} kept for reuse = {room:.0f} GiB for the {prof.host_pool_gb:.0f} GiB host prefix tier of {prof.name}")
+    if room < prof.host_pool_gb:
+        raise RuntimeError(f"{text}: too little; the largest host_pool_gb that passes on this node now is "
+                           f"{max(0, int(room))}")
+    if prof.host_node_gb is not None and nodes:
+        keep = HOST_NODE_SHARE * reserve + kept / 2
+        rooms = {n: v / 2 ** 30 - keep for n, v in sorted(nodes.items())}
+        text += "; " + ", ".join(f"node {n}: {v / 2 ** 30:.0f} - {keep:.0f} = {rooms[n]:.0f} GiB for "
+                                 f"{prof.host_node_gb:.0f}" for n, v in sorted(nodes.items()))
+        if min(rooms.values()) < prof.host_node_gb:
+            raise RuntimeError(f"{text}: too little on a NUMA node; the largest host_node_gb that passes on this node now "
+                               f"is {max(0, int(min(rooms.values())))}")
+    return text
 
 
 def small_prefill(prof: Profile | None = None) -> tuple[int, ...]:

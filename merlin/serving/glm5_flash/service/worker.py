@@ -46,7 +46,7 @@ import sys
 import time
 import traceback
 
-from . import pd_roles, pd_sched, pd_xfer, selftest
+from . import loop_timing, pd_roles, pd_sched, pd_xfer, selftest
 from . import settings as S
 from .link import LeaderLink
 from .scheduler import DecodeRow, Plan, PrefillChunk, ReplicaScheduler, rows_key, xhalf_items
@@ -334,16 +334,18 @@ def _release(log, after: str) -> None:
 
 
 def free_hbm_probe(eng, log) -> float | None:
-    """AgentX stage 0 (opt-in, GLM_FREE_HBM_PROBE=1): this rank's free HBM after warm-up, by allocate-until-refused
+    """AgentX stage 0 (opt-in, GLM_FREE_HBM_PROBE=1; c64 plan 10: always on a profile with min_free_hbm_gb): this
+    rank's free HBM after warm-up, by allocate-until-refused
     (256 / 64 / 16 MiB device tensors after `runtime.release_cached`), freed again -> GiB (None when off / stub)."""
-    if os.environ.get("GLM_FREE_HBM_PROBE", "") != "1" or S.stub_enabled():
+    on = os.environ.get("GLM_FREE_HBM_PROBE", "") == "1" or S.profile().min_free_hbm_gb is not None
+    if not on or S.stub_enabled():
         return None
     import torch
 
     from merlin.serving.glm5_flash.neuron import runtime as rt
 
     rt.release_cached()
-    held, n = [], 0
+    held, n, t = [], 0, None
     for size in (256 << 20, 64 << 20, 16 << 20):
         while n < (30 << 30):
             try:
@@ -354,10 +356,22 @@ def free_hbm_probe(eng, log) -> float | None:
                 break
             held.append(t)
             n += size
-    del held
+    del held, t  # (t: the last block, or the one refused at its read; still held, its segment would stay cached)
     rt.release_cached()
     log(f"free HBM probe: {n / 2**30:.3f} GiB free after warm-up")
     return round(n / 2**30, 3)
+
+
+def check_free_hbm(free_all: list | None, prof, log) -> None:
+    """c64 plan 10: every rank's free HBM after warm-up (GiB, in rank order: every rank holds the same list, so all of
+    them raise or none) against the profile's floor (Profile.min_free_hbm_gb)."""
+    floor = prof.min_free_hbm_gb
+    if floor is None or free_all is None:
+        return
+    log(f"free HBM after warm-up: min {min(free_all):.3f} GiB (floor {floor:g}); per rank {free_all}")
+    low = {r: f for r, f in enumerate(free_all) if f < floor}
+    if low:
+        raise RuntimeError(f"profile {prof.name}: less than {floor:g} GiB of HBM free after warm-up on rank(s) {low}")
 
 
 def replica_gather(value) -> list:
@@ -445,6 +459,36 @@ class StepTimer:
                     dec_rc={k: tuple(v) for k, v in self.dec_rc.items()})
 
 
+class PhaseClock:
+    """glm-agentx-uc-c64 plan 10: where the step loop's wall time goes. `lap(phase)` charges the time since the previous
+    lap to `phase`, so the phases partition the loop's wall time: nothing is unattributed. Host clocks only (one
+    perf_counter call and two list updates per lap, always on, on every rank); the leader reports the totals with its
+    link counters (/state replicas[].phases: seconds and laps since serving began).
+
+    idle: the exchange of an iteration without a step (it blocks up to 1 s for a message); plan; ops: the plan's
+    prefix-cache ops (`run_ops`: host-tier copies, snapshots); launch; pump: the hand-off's pieces; exchange; late: the
+    late exchange; collect; apply: apply_tokens and the leader's report; events: apply_events, the exports it begins
+    and the leader's report (the hand-off's own counters split it: xfer.event_ops_s, export_launch_s, ...)."""
+
+    PHASES = ("idle", "plan", "ops", "launch", "pump", "exchange", "late", "collect", "apply", "events")
+    IDLE, PLAN, OPS, LAUNCH, PUMP, EXCHANGE, LATE, COLLECT, APPLY, EVENTS = range(len(PHASES))
+
+    __slots__ = ("t", "s", "n")
+
+    def __init__(self):
+        self.s, self.n = [0.0] * len(self.PHASES), [0] * len(self.PHASES)
+        self.t = time.perf_counter()
+
+    def lap(self, phase: int) -> None:
+        t = time.perf_counter()
+        self.s[phase] += t - self.t
+        self.n[phase] += 1
+        self.t = t
+
+    def snapshot(self) -> dict:
+        return dict(s={p: round(v, 6) for p, v in zip(self.PHASES, self.s)}, n=dict(zip(self.PHASES, self.n)))
+
+
 class _StepTime:
     """Plan 42 step 3: one step key's step times (launch to ids, s) on the leader (Leader.step_key): the running
     average the late exchange is timed by (EMA) and the shortest of the last RECENT steps (its fail-safe's end)."""
@@ -485,6 +529,7 @@ class Leader:
         self.lm = getattr(link, "meter", None)  # plan 42: the link's counters (link.LinkMeter; test links have none)
         self.steps: dict = {}  # plan 42 step 3: step_key -> _StepTime (the late exchange's timing)
         self.late_run = None  # (launch, shortest step, decode s) of the step's late exchange, for its overrun
+        self.phases: PhaseClock | None = None  # c64 plan 10: the step loop's phase times (`serve` sets it)
 
     # ------------------------------------------------------------------ admission gate
     def _deadline(self) -> float | None:
@@ -689,6 +734,8 @@ class Leader:
         xfer = getattr(self.sched, "xfer", None)
         if xfer is not None:  # plan 37: a P/D pool leader's hand-off counters (pd_xfer.RankXfer.stats)
             d["xfer"] = dict(xfer.stats)
+        if self.phases is not None:
+            d["phases"] = self.phases.snapshot()
         self.link.send(("stats", d))
         self.t_stats = time.monotonic()
 
@@ -730,7 +777,10 @@ def serve(eng, ecfg, rank: int, link, warmed, log, cap: int, fb=_DEFAULT) -> Non
             f"snapshot {sched.cache.snap_bytes} B)" + ("" if pool is None else
                                                       f"; pool-wide budget {pool / 2**30:.2f} GiB per rank summed over "
                                                       f"the {sched.cache.dp} DP groups (plan 44), the host tier above "
-                                                      f"each group's cap"))
+                                                      f"each group's cap") + ("" if sched.cache.host_node_bytes is None else
+                                                                  f"; {sched.cache.host_node_bytes / 2**30:.2f} GiB per "
+                                                                  f"rank per NUMA node, groups on nodes "
+                                                                  f"{sched.cache.host_nodes} (c64 plan 17)"))
     if sched.co_iters:
         log(f"prefill coalescing on: >= {sched.co_groups} DP groups or a chunk held {sched.co_iters} decode iterations")
     if spec is not None:
@@ -747,6 +797,8 @@ def serve(eng, ecfg, rank: int, link, warmed, log, cap: int, fb=_DEFAULT) -> Non
     lead = Leader(link, sched, log) if rank == 0 else None
     exchange = Exchange(rank)
     pump = getattr(sched, "pump", None)  # plan 15 stage 3: a P/D pool's streamed hand-off (pd_xfer.RankXfer.pump)
+    # c64 plan 10: the plan's ops run on the threaded host tier where the pool has one (host_tier.HostTier), else on eng
+    ops_on = getattr(getattr(sched, "xfer", None), "host", None) or eng
     late_on = role == "prefill" and S.late_exchange(prof)  # plan 42 step 3 (the pool's role and profile: every rank)
     if late_on:
         log(f"late exchange on: at {S.LATE_FRAC:g} x the step key's average (or shortest recent) step from launch, "
@@ -759,6 +811,11 @@ def serve(eng, ecfg, rank: int, link, warmed, log, cap: int, fb=_DEFAULT) -> Non
     busy = False
     nxt = None  # plan 4: (plan, handle) of the pipelined decode step in flight (launched, not yet collected)
     t_ids = 0.0
+    clk = PhaseClock()  # c64 plan 10
+    if lead:
+        lead.phases = clk
+    # c64: this thread's run-queue wait, per loop; its line carries the phases too (one timing report)
+    rq = loop_timing.RunQueueClock(pd_roles.role() or "both", rank, log, phases=clk)
     while True:
         if nxt is not None:  # the step launched during the previous iteration; its effective start = previous ids
             plan, h = nxt
@@ -766,10 +823,12 @@ def serve(eng, ecfg, rank: int, link, warmed, log, cap: int, fb=_DEFAULT) -> Non
             t_launch = t_ids
         else:
             plan = sched.plan()
+            clk.lap(clk.PLAN)
             if plan is not None:
                 busy = True
                 t_launch = perf()
-                run_ops(eng, plan, log if (STEP_LOG and lead) else None)
+                run_ops(ops_on, plan, log if (STEP_LOG and lead) else None)
+                clk.lap(clk.OPS)
                 h = eng.prefill_launch(plan.items) if plan.kind == "prefill" else eng.decode_launch(plan.items)
                 if plan.kind == "prefill" and eng.halves > 1:  # the latency layout's prefill halves:
                     h.need_ids = plan.need_ids  # no cross-half id exchange unless a prompt's head id is used
@@ -781,16 +840,21 @@ def serve(eng, ecfg, rank: int, link, warmed, log, cap: int, fb=_DEFAULT) -> Non
             if np_ is not None:
                 run_ops(eng, np_, log if (STEP_LOG and lead) else None)
                 nxt = (np_, fb(np_.items, h, np_.src))
+        clk.lap(clk.LAUNCH)
         moved = pump(plan is not None) if pump is not None else False  # (plan 15 stage 3: the hand-off's pieces)
+        clk.lap(clk.PUMP)
         events = exchange(lead.events(plan is None and not moved) if lead else None)
+        clk.lap(clk.IDLE if plan is None else clk.EXCHANGE)
         if late_on and plan is not None:  # plan 42 step 3: every rank, a step in flight; the leader times it
             late = exchange(lead.late_events(plan, t_launch) if lead else None)
             if late:
                 events = events + late  # (applied after the first exchange's)
+            clk.lap(clk.LATE)
         if plan is not None:
             t_collect = perf()
             ids = eng.collect(h)
             t_ids = perf()
+            clk.lap(clk.COLLECT)
             if tuple(h.shape) != plan.shape:
                 raise RuntimeError(f"engine launched {h.shape}, scheduler planned {plan.shape}")
             h = None
@@ -800,14 +864,18 @@ def serve(eng, ecfg, rank: int, link, warmed, log, cap: int, fb=_DEFAULT) -> Non
                 l64spec.debit(sched.stats.spec_truncated_tokens - cut0)
             if lead:
                 lead.after_step(plan, toks, t_launch, t_collect, t_ids)
+            clk.lap(clk.APPLY)
         freed = sched.apply_events(events)
         if lead:
             lead.after_events(freed)
         else:
             sched.admit_log.clear()  # (only the leader reports it)
+        clk.lap(clk.EVENTS)
+        rq.tick(plan is not None)
         if any(ev[0] == "stop" for ev in events):
             if nxt is not None:  # never leave a launched step uncollected
                 eng.collect(nxt[1])
+            rq.close()
             log("stop event: leaving the step loop")
             return
 
@@ -832,6 +900,7 @@ def serve_spec(eng, sched, rank: int, link, log, cap: int) -> None:
     busy = False
     cur = None  # (plan, handle, effective launch time) of the iteration in flight
     t_ids = perf()
+    rq = loop_timing.RunQueueClock(pd_roles.role() or "both", rank, log)  # c64: this thread's run-queue wait, per loop
     while True:
         h = None
         if cur is not None:
@@ -873,9 +942,11 @@ def serve_spec(eng, sched, rank: int, link, log, cap: int) -> None:
             lead.after_events(freed)
         else:
             sched.admit_log.clear()  # (only the leader reports it)
+        rq.tick(plan is not None)
         if any(ev[0] == "stop" for ev in events):
             if nxt is not None:  # never leave a launched iteration unread
                 eng.spec_read(nxt[1])
+            rq.close()
             log("stop event: leaving the step loop")
             return
         if nxt is not None:
@@ -942,6 +1013,10 @@ def main(argv=None) -> None:
         if pd_roles.role() is not None:  # plan 15: the hand-off regions, compiled and checked before any warm-up step
             stage = "selftest"
             pd_warm = pd_xfer.warm(eng, ecfg, erank, log, keep_staging=pd_roles.role() == "decode")
+            if pd_roles.role() == "prefill" and S.profile().host_threads:  # c64 plan 10: the threaded host tier's too
+                from . import host_tier
+
+                pd_warm["host_tier"] = host_tier.warm(eng, ecfg, erank, log)
         stage = "warmup"
         t1 = time.time()
         warmed, timing = warmup(eng, ecfg, link, log)
@@ -969,6 +1044,7 @@ def main(argv=None) -> None:
         _release(log, "warm-up")
         free_gib = free_hbm_probe(eng, log)  # AgentX stage 0 (opt-in): every rank's free HBM after warm-up
         free_all = replica_gather(free_gib) if free_gib is not None else None
+        check_free_hbm(free_all, prof, log)
         dist.all_reduce(torch.zeros(1))  # CPU barrier: every rank warmed, probed and holds the cap
         log(f"warm-up and cap probe done in {time.time() - t1:.0f} s")
         if link:

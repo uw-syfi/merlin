@@ -77,6 +77,8 @@ would). A dropped entry's "hdrop" is queued on its own group, after that group's
 entry's stripes and run the op). Every rank's cache tracks every group and sees the same events, so the cross-group
 drops are the same on every rank. Plan 8's kept entry is never dropped by its own admission's spills, whatever its
 group: a spill that fits the cap or the pool only without it is skipped.
+Node budgets (glm-agentx-uc-c64 plan 17; host_node_bytes with host_nodes, each group's NUMA node; None: off): the entries of
+one node's groups also share a budget, applied between the cap and the pool by the same rule over that node's groups.
 
 Cross-group prefix migration (issue 19 option B, `xmove`; PrefixCache(xmove=True), off by default and SIM-ONLY:
 `Engine.run_ops` has no xexport / ximport yet and `settings.prefix_config` never turns it on). A request whose deepest
@@ -235,7 +237,7 @@ class PrefixCache:
     def __init__(self, dp: int, arena_tokens: int, nsnap: int, sticky: int = STICKY, copy: bool = True,
                  align: int = SNAP_ALIGN, gran: int = PAGE, host_bytes: int = 0, page_bytes: int = 0,
                  snap_bytes: int = 0, host_min: int = HOST_MIN, xmove: bool = False, memo: bool = True,
-                 host_pool_bytes: int | None = None):
+                 host_pool_bytes: int | None = None, host_node_bytes: int | None = None, host_nodes=()):
         """gran (AgentX stage 3a): the extent granule and the scratch region, a multiple of PAGE: PAGE on a replicated
         arena; a stripe (arena_cp pages) on a CP-striped one, whose logical page p lives on rank p % arena_cp, so
         stripe-aligned extents keep every page copy (src page i -> dst page i) on one rank. A copy op then carries
@@ -243,7 +245,8 @@ class PrefixCache:
         host_bytes (plan 2): the host tier's budget per rank (0: off); page_bytes / snap_bytes: the host bytes of one
         physical arena page / one KDA snapshot on a rank. host_pool_bytes (plan 44): one budget for every group's host
         entries together, in host_used's unit (module docstring, "Pool-wide budget"); host_bytes is then each group's
-        cap. None: each group's own budget only. xmove (issue 19, sim-only): migrate a sticky hit to another
+        cap. None: each group's own budget only. host_node_bytes, host_nodes (c64 plan 17): one budget per NUMA node,
+        in the same unit, and each group's node (module docstring, "Node budgets"). xmove (issue 19, sim-only): migrate a sticky hit to another
         group instead of waiting (module docstring). memo (issue 14, default on): reuse unchanged wait verdicts and per-request page
         hashes (module docstring, "Admission memo")."""
         assert gran % PAGE == 0, gran
@@ -269,6 +272,11 @@ class PrefixCache:
         self.host_bytes, self.page_bytes, self.snap_bytes = int(host_bytes), int(page_bytes), int(snap_bytes)
         assert host_pool_bytes is None or int(host_pool_bytes) >= 0, host_pool_bytes
         self.host_pool_bytes = None if host_pool_bytes is None else int(host_pool_bytes)  # plan 44 (None: off)
+        self.host_node_bytes = None if host_node_bytes is None else int(host_node_bytes)  # c64 plan 17 (None: off)
+        self.host_nodes = tuple(host_nodes)
+        if self.host_node_bytes is not None:
+            assert self.host_node_bytes >= 0 and len(self.host_nodes) == dp, (host_node_bytes, host_nodes, dp)
+            self.stats["host_node_drops"] = 0
         self.host_min = int(host_min)
         self.cp = gran // PAGE
         self.host_pages = HOST_PAGES * self.cp  # logical pages per host chunk
@@ -437,6 +445,10 @@ class PrefixCache:
         out, self.pending = self.pending, [[] for _ in range(self.dp)]
         return out
 
+    def node_groups(self, g: int) -> list[int]:
+        """The groups that share group g's node budget."""
+        return [k for k, n in enumerate(self.host_nodes) if n == self.host_nodes[g]]
+
     def _host_cost(self, npages: int) -> int:
         """Host bytes per rank of a spilled entry: its pages on the most loaded rank of the stripe, plus a snapshot."""
         return -(-npages // self.cp) * self.page_bytes + self.snap_bytes
@@ -458,8 +470,18 @@ class PrefixCache:
         pool = self.host_pool_bytes
         if pool is not None and cost + (keep.nbytes if keep is not None else 0) > pool:
             return  # (the pool counts keep whatever its group)
+        node, near = self.host_node_bytes, ()
+        if node is not None:
+            near = self.node_groups(g)
+            if cost + (keep.nbytes if keep is not None and keep.group in near else 0) > node:
+                return
         while self.host_used[g] + cost > self.host_bytes:
             self._host_drop(min((h for h in self.hosts[g].values() if h is not gkeep), key=lambda h: (h.used, h.hid)))
+        if node is not None:
+            while sum(self.host_used[k] for k in near) + cost > node:
+                self._host_drop(min((h for k in near for h in self.hosts[k].values() if h is not keep),
+                                    key=lambda h: (h.used, h.hid)))
+                self.stats["host_node_drops"] += 1
         if pool is not None:
             while sum(self.host_used) + cost > pool:
                 self._host_drop(min((h for hs in self.hosts for h in hs.values() if h is not keep),
@@ -859,7 +881,11 @@ class PrefixCache:
     # ------------------------------------------------------------------ checks
     def check(self) -> None:
         """Invariants (tests): free ranges and extents tile the arena exactly; snapshot slots are each owned once; the
-        host tier within each group's budget (cap) and, with one, the pool-wide budget (plan 44)."""
+        host tier within each group's budget (cap) and, with them, the pool-wide budget (plan 44) and each node's (c64
+        plan 17)."""
+        assert self.host_node_bytes is None or all(
+            sum(self.host_used[k] for k in self.node_groups(g)) <= self.host_node_bytes for g in range(self.dp)), (
+            self.host_used, self.host_node_bytes, self.host_nodes)
         assert self.host_pool_bytes is None or sum(self.host_used) <= self.host_pool_bytes, (self.host_used,
                                                                                             self.host_pool_bytes)
         for g in range(self.dp):

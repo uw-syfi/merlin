@@ -1,8 +1,10 @@
 """glm-agentx-uc-c64: AGENTX_UC_C64 is AGENTX_UC_C32's 8P:8D deployment at bench_concurrency 64.
 
 - the profile, its /config, and what each deployment launches (every pool's engine config, warm shapes, prefix-cache
-  config and rank environment): equal to C32's but for the prefill pool's MoE form at M 8192 (plan 7), and the decode
-  pool's CP site level and combine (plan 5) and vocab-parallel LM head (plan 6);
+  config and rank environment): equal to C32's but for the prefill pool's host prefix tier (plan 17: 768 GiB, 48 GiB
+  per rank as a group's cap; plan 10: its copies on the helper threads, no late exchange) and prefill MoE form at M 8192
+  (plan 7), and the decode pool's CP site level and combine (plan 5) and vocab-parallel LM head (plan 6);
+- the start-up host-memory line of that tier: passes on this node's numbers, refuses a node without the room;
 - the real multi-process service (CPU stub, HTTP) under 96 requests at once, more than its pools seat, whose decode
   queue waits longer than every hand-off deadline: none fails."""
 
@@ -26,6 +28,8 @@ from merlin.serving.glm5_flash.sim.cost_model import Glm5CostConfig
 C64, C32 = "AGENTX_UC_C64", "AGENTX_UC_C32"
 C64_P, C32_P = "AGENTX_UC_C64_PD_P", "AGENTX_UC_C32_PD_P"
 D64, D32 = "AGENTX_UC_C64_PD_D", "AGENTX_UC_C32_PD_D"
+GIB = 2 ** 30
+POOL = int(S.AGENTX_UC_C64_PD_P_HOST_POOL_GB)  # (plan 17; the tests follow its size)
 
 
 @pytest.fixture
@@ -39,9 +43,13 @@ def test_profile_is_c32s_deployment_at_64_lanes():
     c64, c32 = S.PROFILES[C64], S.PROFILES[C32]
     assert dataclasses.replace(c64, name=C32, concurrency=32, pd=c32.pd) == c32 and c64.concurrency == 64
     assert c64.pd == (C64_P, D64) and c32.pd == (C32_P, D32)
-    assert S.PROFILES[C64_P] == dataclasses.replace(S.PROFILES[C32_P], name=C64_P,
+    assert S.PROFILES[C64_P] == dataclasses.replace(S.PROFILES[C32_P], name=C64_P, host_tier_gb=POOL / 16,
+                                                    host_pool_gb=POOL, host_node_gb=POOL / 2, host_reserve_gb=400.0,
+                                                    host_ready_gb=200.0,
                                                     moe_prefill_m8192_bf16=True,  # (plan 7)
-                                                    scan_cp_selftest=True)  # (plan 11)
+                                                    scan_cp_selftest=True,  # (plan 11)
+                                                    host_threads=True, late_exchange=False,  # (plan 10)
+                                                    min_free_hbm_gb=0.5)
     d64, d32 = S.PROFILES[D64], S.PROFILES[D32]  # level 4 and the NKI combine (plan 5), the LM head (plan 6)
     assert (d32.dsa_cp_fuse, d32.dsa_cp_combine, d32.dsa_cp_combine_buckets) == (3, "xla", ())
     assert (d64.dsa_cp_fuse, d64.dsa_cp_combine) == (4, "nki") and d64.dsa_cp_combine_buckets
@@ -81,6 +89,10 @@ def test_launches_c32s_engines_and_warm_shapes(served_mtp):
     assert (pa["env"].pop(S.PROFILE_ENV), pb["env"].pop(S.PROFILE_ENV)) == (C64_P, C32_P)
     # plan 7: that pool's prefill MoE form at M 8192, the one engine-config field in which the two deployments differ
     assert [x["engine"].pop("moe_prefill_m8192_bf16") for x in (pa, pb)] == [True, False]
+    # the host tier, in the cache's unit (bytes per rank; 8 ranks per DP group): the pool / 8, a node / 16
+    assert (pa["prefix"].pop("host_bytes"), pa["prefix"].pop("host_pool_bytes")) == (POOL * GIB // 16, POOL * GIB // 8)
+    assert (pa["prefix"].pop("host_node_bytes"), pa["prefix"].pop("host_nodes")) == (POOL * GIB // 16, (1, 1, 0, 0))
+    assert (pb["prefix"].pop("host_bytes"), pb["prefix"].pop("host_pool_bytes")) == (32 * GIB, 64 * GIB)
     flat = lambda x: json.dumps(x, sort_keys=True, default=str)  # noqa: E731
     p, d = a["pools"]
     d32 = b["pools"][1]
@@ -94,6 +106,40 @@ def test_launches_c32s_engines_and_warm_shapes(served_mtp):
     assert (p["role"], d["role"]) == S.PD_ROLES and p["cores"] == list(range(32)) and d["cores"] == list(range(32, 64))
     assert d["warm"] == [("spec", B, C) for B in (16, 24) for C in sorted(S.AGENTX_UC_D_SPEC_BUCKETS, reverse=True)]
     assert p["warm"] and all(sh[0] == "prefill" for sh in p["warm"])
+
+
+def test_host_memory_line(tmp_path, monkeypatch):
+    """The tier, 24 GiB kept for reuse and 400 GiB left free are the least MemAvailable that starts. Only C64's prefill pools check."""
+    p = S.PROFILES[C64_P]
+    assert f"for the {POOL} GiB host prefix tier" in S.host_memory_check(p, (POOL + 424) * GIB)
+    with pytest.raises(RuntimeError, match=f"largest host_pool_gb that passes on this node now is {POOL - 1}"):
+        S.host_memory_check(p, (POOL + 423) * GIB)
+    monkeypatch.setenv("GLM_HOST_TIER_GB", "0")  # (tier off: nothing to hold)
+    assert S.host_memory_check(p, 0) is None
+    monkeypatch.delenv("GLM_HOST_TIER_GB")
+    assert all(S.host_memory_check(q, 0) is None for n, q in S.PROFILES.items() if n != C64_P)
+    f = tmp_path / "meminfo"
+    f.write_text("MemTotal:  3 kB\nMemAvailable:    2 kB\n")
+    assert S.mem_available_bytes(str(f)) == 2048
+
+
+def test_rank_0_checks_the_host_memory_after_the_device_cases(monkeypatch):
+    from merlin.serving.glm5_flash.service import selftest, selftest_mhc_prefill
+
+    from merlin.serving.glm5_flash.service import host_memory
+
+    monkeypatch.setattr(host_memory, "node_available", lambda a: {0: a // 2, 1: a // 2})
+    monkeypatch.setenv(S.PROFILE_ENV, C64_P)
+    monkeypatch.setattr(selftest_mhc_prefill, "make_cases", lambda *a: [])  # (run_engine's last cases: a device's)
+    monkeypatch.setattr(selftest, "device_cases", lambda *a: [selftest.Case("kda_prefill", "kda_prefill", lambda: 0.0)])
+    monkeypatch.setattr(S, "mem_available_bytes", lambda: (POOL + 423) * GIB)
+    eng, logs = types.SimpleNamespace(), []
+    assert len(selftest.run_engine(eng, 1, 32, logs.append)) == 1  # (rank 0 alone reads it)
+    with pytest.raises(RuntimeError, match="too little"):
+        selftest.run_engine(eng, 0, 32, logs.append)
+    monkeypatch.setattr(S, "mem_available_bytes", lambda: 1300 * GIB)
+    selftest.run_engine(eng, 0, 32, logs.append)
+    assert any(x.startswith("host memory: MemAvailable 1300 GiB") for x in logs)
 
 
 def test_config(served_mtp, tmp_path, monkeypatch):

@@ -5628,6 +5628,7 @@ def cp_combine_case_run(cp: int, rank: int, w, compile_fn, dev, log, ag, rs, C: 
 
 from merlin.serving.glm5_flash.service.selftest_mhc_prefill import install as _install_mhc_prefill; _install_mhc_prefill(globals())  # plan 15
 from merlin.serving.glm5_flash.service.selftest_pd import install as _install_pd; _install_pd(globals())  # glm-agentx-uc-c32 plan 15
+from merlin.serving.glm5_flash.service.selftest_hostmem import install as _install_hostmem; _install_hostmem(globals())  # glm-agentx-uc-c64 plan 2
 from merlin.serving.glm5_flash.service.selftest_moe_m8192 import install as _install_m8192; _install_m8192(globals())  # glm-agentx-uc-c64 plan 7
 from merlin.serving.glm5_flash.service.selftest_vp import install as _install_vp; _install_vp(globals())  # glm-agentx-uc-c64 plan 6 (LM head)
 from merlin.serving.glm5_flash.service.selftest_scan_cp import install as _install_scan_cp; _install_scan_cp(globals())  # glm-agentx-uc-c64 plan 11
