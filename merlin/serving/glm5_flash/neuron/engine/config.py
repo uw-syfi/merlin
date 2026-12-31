@@ -63,6 +63,17 @@ class EngineConfig:
     # sites also run level 2 with the indexer scores in the select kernel (`dsa.set_cp_fuse` rows, `dsa._fuse_level`;
     # Profile.dsa_cp_fuse_rows); empty: only one-request sites fuse (as before)
     dsa_cp_fuse_rows: tuple = ()
+    # glm-agentx-uc-c32 plan 56: the CP decode combine on a striped arena (dsa.CP_COMBINE, set by the Engine beside
+    # CP_FUSE, `dsa.set_cp_combine`; Profile.dsa_cp_combine): "xla" (default) the torch ops of `dsa._cp_combine`;
+    # "nki" the lse merge and the weighted partials' layout as one NKI program, bitwise them, at the (rows, context
+    # bucket) pairs of dsa_cp_combine_buckets only (dsa.CP_COMBINE_BUCKETS; Profile.dsa_cp_combine_buckets: the CPU
+    # compile gate's spill-equal buckets); every other bucket keeps the XLA ops
+    dsa_cp_combine: str = "xla"
+    dsa_cp_combine_buckets: tuple = ()
+    # glm-agentx-uc-c64 plan 6 (C32 plan 49): 1 = the verify's LM head and every MTP draft pass's run vocab-parallel over
+    # the world (`spec_vp`: a rank scores 1 / world of the vocab on every DP group's rows), 0 = over the TP group. The
+    # ids are the same; self-tested at startup when 1 (`selftest_vp.lm_head_vp_cases`)
+    lm_head_vp: int = 0
     # AgentX stage 0 (j17): a prefill step whose deepest chunk start + the full chunk (max(prefill_buckets)) passes
     # this position runs the small chunk (min(prefill_buckets) rows) at the top context bucket; every other step the
     # full chunk at its own bucket (0: the plain bucket rule). The long-context prefill DSA region's scratch is
@@ -92,6 +103,9 @@ class EngineConfig:
     # (Profile.moe_local; the Engine sets moe.DECODE_LOCAL from it, `moe.set_decode_local`): "a" bitwise the M <= 128
     # body, "b" re-associated; "" (default) the M <= 128 body. M <= 64 and per-channel shards are unaffected.
     moe_local: str = ""
+    # glm-agentx-uc-c64 plan 7: the prefill MoE partial at 4096 < M <= 8192 gathered rows born BF16 (kernel iprbh) in
+    # place of the fp32 partial (ipz) + one cast (Profile.moe_prefill_m8192_bf16; `moe.set_prefill_m8192_bf16`)
+    moe_prefill_m8192_bf16: bool = False
     # The latency layout (engine/l64.py): "dp" decodes on this layout; "l64" prefills on it and decodes on the 64-rank
     # latency replica over every core of the launch, this layout being one of its `halves` prefill halves of `world`
     # ranks; its one decode bucket is the latency decode's row bucket (`l64_rows`). The scheduler's groups are then the

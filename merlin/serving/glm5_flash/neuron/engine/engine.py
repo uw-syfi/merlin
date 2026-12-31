@@ -931,10 +931,10 @@ class Engine:
                                     "collectives of the merge and combine)", cp, ecfg.tp)
         dsa.ARENA_CP = cp  # AgentX stage 3a (every rank the same value before any region is traced)
         dsa.CP_SITE_WORLD = _launch_world(world)  # glm-agentx-uc-c32 plan 40 step 2: level 3's in-kernel all-gather
-        dsa.set_cp_fuse(int(getattr(ecfg, "dsa_cp_fuse", 0) or 0) if cp > 1 else 0,  # issue #21 (the profile's level)
-                        rows=tuple((B, ecfg.spec_n) for B in getattr(ecfg, "dsa_cp_fuse_rows", ()) or ()) if cp > 1
-                        else ())  # plan 9 step 3: the profile's multi-request verify sites at level 2
-        moe.set_decode_local(getattr(ecfg, "moe_local", "") or "")  # plan 38: the profile's item-local decode MoE
+        fuse_rows = tuple((B, ecfg.spec_n) for B in getattr(ecfg, "dsa_cp_fuse_rows", ()) or ())  # plan 9 step 3
+        dsa.set_cp_fuse(*((int(getattr(ecfg, "dsa_cp_fuse", 0) or 0), fuse_rows) if cp > 1 else (0, ())))  # issue #21
+        dsa.set_cp_combine_of(ecfg, cp)  # plan 56: the profile's CP decode combine (C64_PD_D: "nki" at its buckets)
+        moe.set_profile_forms(ecfg)  # plan 38: the item-local decode MoE; uc-c64 plan 7: the M-8192 prefill MoE table
         if ecfg.arena_tokens:  # plan 7: the served union / fused-front arena prefill kernels (none without an arena)
             dsa.prefill_long_kernels()
         self.cp = cp
@@ -960,7 +960,7 @@ class Engine:
             from . import spec
 
             spec.load(self, ck)
-        self.weight_bytes = _tree_bytes(self.w) + _tree_bytes(self.w_head) + _tree_bytes(self.wm)
+        self.weight_bytes = _tree_bytes(self.w) + _tree_bytes(self.w_head) + _tree_bytes([self.wm, getattr(self, "w_vp", None)])
         self.log(f"weights loaded in {time.time() - t0:.0f} s ({self.weight_bytes / 1e9:.2f} GB on device)")
         if ecfg.decode_layout == "l64":
             self._attach_l64(ck, spec)

@@ -2829,8 +2829,8 @@ def device_cases(eng, rank: int, world: int, log, compile_fn=None) -> list[Case]
                 cases.append(Case("dsa_cp_decode_select", "dsa_arena",
                                   lambda: cp_decode_select_case_run(cpw, eng.tp_rank, wd_attn, compile_fn, dev, log,
                                                                     E._tp_gather, E._tp_rs)))
-                # glm-agentx-uc-c32 plan 40 step 2: at level 3 the one-program site against level 2, bit for bit (o),
-                # at D's smallest and largest site buckets, 16 / 24 rows, deep rows + exact-tie inputs, every rank
+                cases += cp_r2_combine_cases(eng, cpw, wd_attn, compile_fn, dev, log, E)  # C32 plans 53 / 56 (level 4)
+                # plan 40 step 2: at level 3 the one-program site against level 2, bit for bit (o), at D's buckets
                 for B_s, C_s in cp_site_cases(eng.ecfg):
                     cases.append(Case(cp_site_case_name(B_s, C_s), "dsa_arena",
                                       lambda B_s=B_s, C_s=C_s: cp_site_case_run(
@@ -5377,6 +5377,258 @@ def run_determinism(eng, ecfg, rank: int, log, progress=None, *, combine, gather
         dog.cancel()
     log(f"SELFTEST determinism: all {len(out)} cases passed in {time.monotonic() - t_all:.0f} s")
     return out
+
+
+# ---- glm-agentx-uc-c64 plan 5: the start-up cases of the C32 plans 53 + 56 (after every function above, whose traced
+# lines keep their numbers and so their graphs' NEFF cache keys). TEST_TIMEOUT_SCALE["dsa_arena"] = 3.0 re-checked,
+# unchanged: at level 4 plan 9's 14 cases compile level 4's site instead of level 3's, `cp_site_r2_cases` adds its
+# shapes x (level 4 + two debug site) regions and `cp_combine_cases` AGENTX_UC_C64_PD_D's 6 cases of 2 regions each;
+# j110's whole dsa_arena group (cold site regions, 12-18 s per case) took ~370 s of the 2,700 s watchdog.
+
+
+def cp_r2_combine_cases(eng, cpw: int, wd_attn, compile_fn, dev, log, E) -> list:
+    """`device_cases`' cases of C32 plans 53 and 56 (none below level 4 / without the NKI combine): the re-pipelined
+    site against level 3 (o bit for bit; the kernels' sel / cand / keep / stats bit for bit, o_lat where a key is live),
+    and the NKI combine against the XLA ops (o and o_lat bit for bit) at every verify row count, on the decode calls'
+    pieces (level 0) and on the level-3 / 4 sites' outputs, at a bucket the program serves where its form has one."""
+    env = (cpw, eng.tp_rank, wd_attn, compile_fn, dev, log, E._tp_gather, E._tp_rs)
+    out = [Case(cp_site_r2_case_name(B, C), "dsa_arena", lambda B=B, C=C: cp_site_r2_case_run(*env, C, B))
+           for B, C in cp_site_r2_cases(eng.ecfg)]
+    return out + [Case(cp_combine_case_name(B, lv), "dsa_arena",
+                       lambda B=B, lv=lv, C=C: cp_combine_case_run(*env, C, B, lv))
+                  for B, lv, C in cp_combine_cases(eng.ecfg)]
+
+
+def cp_site_r2_cases(ecfg) -> tuple[tuple[int, int], ...]:
+    """glm-agentx-uc-c32 plan 53: the re-pipelined site's self-test shapes: none below level 4; else `cp_site_cases`'
+    (every multi-request row count the profile fuses at its smallest and largest site bucket) and every served (B, C)
+    whose schedule is an exception (`dsa_cp_site_r2_nki.SCHED_R2_AT`), so the level 4 vs 3 check covers each schedule
+    the site serves (sorted)."""
+    cp = int(getattr(ecfg, "arena_cp", 1) or 1)
+    if int(getattr(ecfg, "dsa_cp_fuse", 0) or 0) < 4 or cp <= 1:
+        return ()
+    from merlin.serving.glm5_flash.neuron.ops import dsa
+    from merlin.serving.glm5_flash.neuron.ops.dsa_cp_site_r2_nki import SCHED_R2_AT
+
+    out = set(cp_site_cases(ecfg))
+    for B in tuple(getattr(ecfg, "dsa_cp_fuse_rows", ()) or ()):
+        for C in sorted(set(ecfg.spec_buckets)):
+            Pl = dsa.cp_local_pages(C, cp) * dsa.PK_PAGE
+            if (B, Pl) in SCHED_R2_AT and dsa._qk_ok(B, 4, Pl) and dsa._site_ok(B, 4, Pl):
+                out.add((B, C))
+    return tuple(sorted(out))
+
+
+def cp_site_r2_case_name(B: int, C: int) -> str:
+    return f"dsa_cp_site_r2_b{B}_{C}"
+
+
+def _cp_site_raw_region(q, q_idx, wts, w, lat, pk, base_r, start, C, cp, ag, rev):
+    """Plan 53: `dsa.cp_decode`'s level 3 / 4 q path and its site kernel (rev 1 / 2) with the debug outputs, no
+    combine -> (o_lat, stats, sel, keep, cand, scores), the kernel's raw outputs on this rank."""
+    import torch
+
+    from merlin.serving.glm5_flash.neuron.ops import dsa
+
+    B, Hl, _ = q.shape
+    Pl = dsa.cp_local_pages(C, cp) * dsa.PK_PAGE
+    q_lat = torch.einsum("bhd,hdr->bhr", q, w["w_uk"]) * dsa.SCALE
+    qa = ag(q_lat.contiguous()).view(cp, B, Hl, dsa.KV_LORA).permute(1, 0, 2, 3).reshape(B, cp * Hl, dsa.KV_LORA)
+    return dsa.cp_site_call(q_idx.to(torch.bfloat16), wts, pk.view(-1, dsa.PK_SITE_ROW), base_r, start, qa,
+                            lat.view(lat.shape[0] // dsa.KPOOL, dsa.KPOOL * dsa.KV_LORA), cp=cp, n=4, Pl=Pl, rev=rev,
+                            debug=1)
+
+
+CP_SITE_LIVE = 1e29  # plan 53: a (row, head) whose stats -max is below this has a live key on the rank (dead: 1e30)
+
+
+def cp_site_r2_compare(raw1, raw2) -> dict:
+    """Plan 53: the re-pipelined site's raw outputs `raw2` against level 3's `raw1` (CPU tensors (o_lat [B, H, 512],
+    stats [2, B H], sel, keep, cand, scores)) -> {sel, cand, keep, stats, scores: bit for bit; o_lat_live: o_lat bit for
+    bit on every (row, head) where the rank holds a live key (stats -max < CP_SITE_LIVE); dead_diff: the number of
+    (row, head) cells that differ where it holds none (allowed: `dsa._cp_combine` weights them by exactly 0)}."""
+    import torch
+
+    o1, st1, s1, k1, c1, sc1 = raw1
+    o2, st2, s2, k2, c2, sc2 = raw2
+    res = dict(sel=bits_equal(s1, s2), cand=bits_equal(c1, c2), keep=bits_equal(k1, k2), stats=bits_equal(st1, st2),
+               scores=bits_equal(sc1, sc2))
+    B = s1.shape[0]
+    if o1.dtype != o2.dtype or o1.shape != o2.shape:
+        return dict(res, o_lat_live=False, dead_diff=-1)
+    cells = o1.contiguous().view(torch.uint8).view(B, -1, o1.shape[-1] * o1.element_size()) != \
+        o2.contiguous().view(torch.uint8).view(B, -1, o2.shape[-1] * o2.element_size())
+    diff = cells.any(-1)  # [B, H]
+    live = st1.reshape(2, B, -1)[0] < CP_SITE_LIVE
+    res.update(o_lat_live=not bool((diff & live).any()), dead_diff=int((diff & ~live).sum()))
+    return res
+
+
+def cp_site_r2_case_run(cp: int, rank: int, w, compile_fn, dev, log, ag, rs, C: int, B: int,
+                        seed: int = 36000) -> float:
+    """glm-agentx-uc-c32 plan 53: level 4 (the re-pipelined site, its two in-kernel TP all-gathers per request)
+    against level 3 in compiled graphs with the real TP collectives, B rows of B / 4 requests deep in bucket C, on
+    CP_SITE_KINDS' inputs ("ties": exact ties across the ranks at every row's 512th; "equal": rows where most ranks hold
+    no live key): `dsa.cp_decode`'s o bit for bit (and finite), and the two site kernels' raw outputs
+    (`cp_site_r2_compare`: sel, cand, keep, stats, scores bit for bit, o_lat bit for bit on every live cell). 0.0 when
+    every check holds, else inf (fails closed). Every rank of the TP group runs it."""
+    import functools
+
+    import torch
+
+    from merlin.serving.glm5_flash.neuron.ops import dsa
+
+    Pl = dsa.cp_local_pages(C, cp) * dsa.PK_PAGE
+    lv = {lvl: dsa._fuse_level(lvl, dsa.cp_select_uses_kernel(B, Pl, cp), B, 4, Pl) for lvl in (3, 4)}
+    if lv != {3: 3, 4: 4}:  # the shape must run both sites (`dsa.CP_FUSE_ROWS`, `_site_ok`)
+        log(f"selftest {cp_site_r2_case_name(B, C)} SETUP: B {B} n 4 at Pl {Pl} runs levels {lv} (CP_FUSE_ROWS "
+            f"{sorted(dsa.CP_FUSE_ROWS)}, rank {rank})")
+        return float("inf")
+    fns = {lvl: compile_fn(functools.partial(_cp_decode_fuse_region, C=C, cp=cp, ag=ag, rs=rs, fuse=lvl))
+           for lvl in (3, 4)}
+    raws = {rev: compile_fn(functools.partial(_cp_site_raw_region, C=C, cp=cp, ag=ag, rev=rev)) for rev in (1, 2)}
+    res, ok = {}, True
+    for kind in CP_SITE_KINDS:
+        ins = cp_site_case_inputs(cp, w["w_uk"].shape[0], rank, seed, C, B, kind)
+        args = [t.to(dev) for t in ins[:3]] + [w] + [t.to(dev) for t in ins[3:]]
+        a, b = (fns[lvl](*args).cpu() for lvl in (3, 4))
+        r = dict(o=bool(bits_equal(a, b)) and bool(torch.isfinite(a.float()).all()))
+        out = {rev: tuple(t.cpu() for t in raws[rev](*args)) for rev in (1, 2)}
+        r.update(cp_site_r2_compare(out[1], out[2]))
+        res[kind] = r
+        ok = ok and all(bool(v) for k, v in r.items() if k != "dead_diff") and r["dead_diff"] >= 0
+    log(f"selftest {cp_site_r2_case_name(B, C)} (level 4 vs 3, B {B} n 4, rank {rank}; bitwise o, sel / cand / keep / "
+        f"stats / scores, o_lat where a key is live; dead_diff = differing cells without one): {res}")
+    return 0.0 if ok else float("inf")
+
+
+# glm-agentx-uc-c32 plan 56: the inputs of `cp_combine_case_run` (CP_SITE_KINDS' plus "short": rows at the first
+# positions of their extents, the MTP passes' masked rows read position 0, so most ranks hold no live key for them)
+CP_COMBINE_KINDS = CP_SITE_KINDS + ("short",)
+CP_COMBINE_SHORT = (0, 37, 2040, 2050, 6141, 16380)  # request j's first verify row's position in the "short" inputs
+
+
+def cp_combine_cases(ecfg) -> tuple[tuple[int, int, int], ...]:
+    """glm-agentx-uc-c32 plan 56: the NKI combine's self-test cases ((rows B, site level, context bucket C), ...): none
+    unless the engine runs it (EngineConfig.dsa_cp_combine "nki" at some bucket of dsa_cp_combine_buckets, on a striped
+    arena, with the MTP verify); else every verify row count (spec_rows; 4 rows per request) at level 0 (the decode
+    calls' 4-row pieces) and, for the rows the profile fuses, at levels 3 and 4 up to the profile's level (the
+    one-program site's o_lat / stats). Each case's bucket: the smallest bucket of its form (level 0: no fused site;
+    3 / 4: the site, `cp_site_cases`' rule) that the program serves (dsa_cp_combine_buckets), else that form's smallest
+    bucket. The program's shape depends on (B, its pieces) only, so each served bucket's form has its case."""
+    from merlin.serving.glm5_flash.neuron.ops import dsa
+
+    cp = int(getattr(ecfg, "arena_cp", 1) or 1)
+    served = {(int(B), int(C)) for B, C in (getattr(ecfg, "dsa_cp_combine_buckets", ()) or ())}
+    if (getattr(ecfg, "dsa_cp_combine", "xla") != "nki" or not served or cp <= 1
+            or not getattr(ecfg, "dp_spec", False)):
+        return ()
+    assert ecfg.spec_n == 4, ("the combine cases' inputs are blocks of 4 verify rows", ecfg.spec_n)
+    level = int(getattr(ecfg, "dsa_cp_fuse", 0) or 0)
+    fused = tuple(getattr(ecfg, "dsa_cp_fuse_rows", ()) or ()) if level >= 2 else ()
+    bk = sorted(set(ecfg.spec_buckets))
+    pl = {C: dsa.cp_local_pages(C, cp) * dsa.PK_PAGE for C in bk}
+    out = []
+    for B in ecfg.spec_rows:
+        pick = lambda cs, B=B: next((C for C in cs if (B, C) in served), cs[0])  # noqa: E731
+        unfused = [C for C in bk if not (B in fused and dsa._qk_ok(B, 4, pl[C]))]
+        if unfused:
+            out.append((B, 0, pick(unfused)))
+        site = [C for C in bk if B in fused and dsa._qk_ok(B, 4, pl[C]) and dsa._site_ok(B, 4, pl[C])]
+        out += [(B, lvl, pick(site)) for lvl in (3, 4) if site and level >= lvl]
+    return tuple(out)
+
+
+def cp_combine_case_name(B: int, level: int) -> str:
+    return f"dsa_cp_combine_b{B}_l{level}"
+
+
+def cp_combine_case_inputs(cp: int, Hl: int, rank: int, seed: int, C: int, B: int, kind: str):
+    """Plan 56: `cp_site_case_inputs`' (B rows of B / 4 requests, this rank's random arena; deep / ties / equal), and
+    "short": the deep inputs with request j's 4 rows at CP_COMBINE_SHORT[j] + 0 .. 3 (position 0: one visible token;
+    < 2048: rank 0's page alone) -> (q, q_idx, wts, lat, pk, base_r, start)."""
+    import torch
+
+    if kind != "short":
+        return cp_site_case_inputs(cp, Hl, rank, seed, C, B, kind)
+    q, q_idx, wts, lat, pk, base_r, _ = cp_site_case_inputs(cp, Hl, rank, seed, C, B, "deep")
+    start = torch.tensor([CP_COMBINE_SHORT[(b // 4) % len(CP_COMBINE_SHORT)] + b % 4 for b in range(B)],
+                         dtype=torch.int32)
+    return q, q_idx, wts, lat, pk, base_r, start
+
+
+def _cp_combine_region(q, q_idx, wts, w, lat, pk, base_r, start, C, cp, ag, rs, fuse, combine):
+    """Plan 56: `dsa.cp_decode` (n 4) at site level `fuse` with the combine `combine` ("xla" | "nki", explicit: at any
+    bucket) -> (o [B, Hl, 256], o_lat [B, Hl, 512] fp32)."""
+    from merlin.serving.glm5_flash.neuron.ops import dsa
+
+    return dsa.cp_decode(q, q, q_idx, wts, w, lat, pk, base_r, start, C, 4, ag, rs, cp, fuse=fuse, combine=combine,
+                         ret_lat=True)
+
+
+def _first_diffs(a, b, n: int = 4) -> list:
+    """The first n elements where a and b (same dtype and shape) differ bitwise: (index, a, b, a bits, b bits)."""
+    import torch
+
+    ai, bi = a.contiguous().view(-1), b.contiguous().view(-1)
+    iv = torch.int32 if a.element_size() == 4 else torch.int16
+    au, bu = ai.view(iv), bi.view(iv)
+    mask = (1 << (8 * a.element_size())) - 1
+    idx = (au != bu).nonzero().view(-1)[:n].tolist()
+    return [(tuple(int(x) for x in torch.unravel_index(torch.tensor(i), a.shape)), float(ai[i]), float(bi[i]),
+             hex(int(au[i]) & mask), hex(int(bu[i]) & mask)) for i in idx]
+
+
+def cp_combine_case_run(cp: int, rank: int, w, compile_fn, dev, log, ag, rs, C: int, B: int, level: int,
+                        seed: int = 37000) -> float:
+    """glm-agentx-uc-c32 plan 56: `dsa.cp_decode` with the NKI combine against the XLA combine in compiled graphs with
+    the real TP collectives, B rows of B / 4 requests in bucket C at site level `level` (0: the decode calls' 4-row
+    pieces; 3 / 4: the one-program site's o_lat / stats), on CP_COMBINE_KINDS' inputs (exact ties across the ranks,
+    rows where most ranks hold no live key, the short rows of the MTP passes): o and o_lat bit for bit, and finite ->
+    0.0, else inf (fails closed; the first differing values of both are logged). Every rank of the TP group runs it."""
+    import functools
+
+    import torch
+
+    from merlin.serving.glm5_flash.neuron.ops import dsa
+
+    Hl = w["w_uk"].shape[0]
+    Pl = dsa.cp_local_pages(C, cp) * dsa.PK_PAGE
+    eff = dsa._fuse_level(level, dsa.cp_select_uses_kernel(B, Pl, cp), B, 4, Pl)
+    pieces = 1 if level >= 3 else -(-B // dsa.CP_DECODE_ROWS)
+    if eff != level or not dsa.cp_combine_nki_ok(B, Hl, cp, pieces):  # the shape must run that site and the program
+        log(f"selftest {cp_combine_case_name(B, level)} SETUP: B {B} n 4 at Pl {Pl} runs level {eff}, not {level}, or "
+            f"the NKI combine does not fit ({pieces} pieces; CP_FUSE_ROWS {sorted(dsa.CP_FUSE_ROWS)}, rank {rank})")
+        return float("inf")
+    fns = {impl: compile_fn(functools.partial(_cp_combine_region, C=C, cp=cp, ag=ag, rs=rs, fuse=level, combine=impl))
+           for impl in dsa.CP_COMBINES}
+    res, ok = {}, True
+    for kind in CP_COMBINE_KINDS:
+        ins = cp_combine_case_inputs(cp, Hl, rank, seed, C, B, kind)
+        args = [t.to(dev) for t in ins[:3]] + [w] + [t.to(dev) for t in ins[3:]]
+        (o_x, l_x), (o_n, l_n) = (tuple(t.cpu() for t in fns[impl](*args)) for impl in ("xla", "nki"))
+        r = dict(o=bits_equal(o_x, o_n), o_lat=bits_equal(l_x, l_n),
+                 finite=bool(torch.isfinite(o_x.float()).all()) and bool(torch.isfinite(l_x).all()))
+        if not all(r.values()):
+            ok = False
+            for tag, a, b in (("o", o_x, o_n), ("o_lat", l_x, l_n)):
+                if a.dtype == b.dtype and a.shape == b.shape and not bits_equal(a, b):
+                    nd = int((a.contiguous().view(-1).view(torch.uint8) != b.contiguous().view(-1).view(torch.uint8))
+                             .view(-1, a.element_size()).any(-1).sum())
+                    log(f"selftest {cp_combine_case_name(B, level)} MISMATCH {kind} {tag} (rank {rank}): {nd} of "
+                        f"{a.numel()} differ; first (index, xla, nki, xla bits, nki bits): {_first_diffs(a, b)}")
+                elif a.dtype != b.dtype or a.shape != b.shape:
+                    log(f"selftest {cp_combine_case_name(B, level)} MISMATCH {kind} {tag} (rank {rank}): xla "
+                        f"{a.dtype} {tuple(a.shape)} vs nki {b.dtype} {tuple(b.shape)}")
+        res[kind] = r
+    log(f"selftest {cp_combine_case_name(B, level)} (cp_decode level {level}, B {B} n 4, C {C}, rank {rank}; the NKI "
+        f"combine vs the XLA ops, bitwise o and o_lat): {res}")
+    return 0.0 if ok else float("inf")
+
+
 from merlin.serving.glm5_flash.service.selftest_mhc_prefill import install as _install_mhc_prefill; _install_mhc_prefill(globals())  # plan 15
 from merlin.serving.glm5_flash.service.selftest_pd import install as _install_pd; _install_pd(globals())  # glm-agentx-uc-c32 plan 15
+from merlin.serving.glm5_flash.service.selftest_moe_m8192 import install as _install_m8192; _install_m8192(globals())  # glm-agentx-uc-c64 plan 7
+from merlin.serving.glm5_flash.service.selftest_vp import install as _install_vp; _install_vp(globals())  # glm-agentx-uc-c64 plan 6 (LM head)
+from merlin.serving.glm5_flash.service.selftest_scan_cp import install as _install_scan_cp; _install_scan_cp(globals())  # glm-agentx-uc-c64 plan 11
 from merlin.serving.glm5_flash.service.selftest_pad import install as _install_pad; _install_pad(globals())  # glm-agentx-uc-c64 plan 15

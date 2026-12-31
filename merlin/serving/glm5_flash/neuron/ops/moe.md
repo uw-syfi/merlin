@@ -1194,6 +1194,15 @@ flags; no full-stack step-time A/B was run. Re-adding the form for AGENTX_UC_C32
 shards and real per-layer routing (none verified on this host: no torch_xla, checkpoint or routing dumps). See
 `docs/KNOWN_DEAD_ENDS.md` "Prefill MoE".
 
+**The exception: C64's prefill pool (glm-agentx-uc-c64 plan 7).** Profile
+`AGENTX_UC_C64_PD_P` sets `moe_prefill_m8192_bf16`: the Engine puts `PREFILL_BY_M_M8192_BF16` in place of the default
+table, so `4096 < M <= 8192` runs `ipr` and its bf16 twin `iprbh` on a shared partial born bf16 (no fp32 partial, no cast);
+`M <= 4096` keeps `ipz`. That pool's steps mostly have 3-4 busy DP groups, above the break-even; a step with one busy
+group (about 10 tiles) gains least. Every other profile keeps the default table. The start-up self-test checks the path on
+every rank against ipz + cast (`moe_prefill_m8192_bf16`, `moe_prefill_m8192_bf16_pad`). The step A/B this section asked for
+(j7, both forms in one process on the 32 ranks, 2048 x 131,072, base 706.1 ms): -42.8 / -35.2 / -25.1 / -15.1 ms with 4 / 3 /
+2 / 1 busy DP groups. The HBM cost was not measured.
+
 **Item 2: `moe_prefill_map_nki.prefill_map`, ruled out as low value (not changed).**
 - j81 NTFF at M 16384: 160-170 us per layer, of which `nonzero_with_count` is 84 us, the token-major HBM bounce 19 us and the back half 24 us. That is 7.1 ms per prefill step over 42 layers, about 1.1 % of the step's prefill MoE time.
 - The replay's ceiling for removing the whole kernel (`prefill_moe_scale=0.989`) is +0.1 % (C64 8k1k) to +0.4 % (AGENTX_UC_C32) tok/s/chip.

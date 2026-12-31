@@ -37,6 +37,7 @@ from merlin.serving.glm5_flash.service import settings as S
 from merlin.serving.glm5_flash.service.scheduler import ReplicaScheduler, Seq, arena_span
 
 PD, PDD = "AGENTX_UC_C32", "AGENTX_UC_C32_PD_D"
+D64 = "AGENTX_UC_C64_PD_D"
 SPEC = {"mode": "real", "al": 2.0}
 GRAN = 2048 * S.AGENTX_UC_ARENA_CP  # one CP stripe of logical tokens (the decode arena's allocation granule)
 CORPUS = Path(os.environ.get("GLM_AGENTX_CORPUS", "/home/ec2-user/agentx-data/traces_uncapped.jsonl"))
@@ -111,7 +112,8 @@ def _deep_layout(s, lefts=((100, 400), (150, 410), (90, 380), (200, 390))):
 # ------------------------------------------------------------------------------------------- the setting and wiring
 def test_backfill_is_the_pd_decode_profiles_and_off_elsewhere():
     assert S.PROFILES[PDD].decode_admit == "backfill" == S.AGENTX_UC_PD_D_ADMIT
-    assert all(p.decode_admit == "fifo" for name, p in S.PROFILES.items() if name != PDD)
+    assert all(p.decode_admit == "fifo" for name, p in S.PROFILES.items() if name not in (PDD, D64))
+    assert S.PROFILES[D64].decode_admit == "backfill"  # AGENTX_UC_C64's decode pool
     assert S.Profile.__dataclass_fields__["decode_admit"].default == "fifo"
     assert pd_sched.pool_options("decode", S.PROFILES[PDD]) == {"admit": "backfill"}
     assert pd_sched.pool_options("prefill", S.PROFILES["AGENTX_UC_C32_PD_P"]) == {}

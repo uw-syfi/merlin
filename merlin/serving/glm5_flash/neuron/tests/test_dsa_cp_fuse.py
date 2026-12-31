@@ -395,20 +395,26 @@ def test_set_cp_fuse(monkeypatch):
     assert dsa.CP_FUSE == 0 and dsa.CP_FUSE_ROWS == frozenset()
     # glm-agentx-uc-c32 plan 40 step 2: level 3 needs its all-gather's world (an argument, else CP_SITE_WORLD: the
     # engine's launch world, set before this call); only level 3 builds the one-program site
-    site = []
+    site, site2 = [], []
     monkeypatch.setattr(dsa, "cp_site_kernel", lambda: site.append(1))
+    monkeypatch.setattr(dsa, "cp_site_kernel_r2", lambda: site2.append(1))  # plan 53: level 4's site
     monkeypatch.setattr(dsa, "CP_SITE_WORLD", 0)
     with pytest.raises(AssertionError):
         dsa.set_cp_fuse(3)
     with pytest.raises(AssertionError):
-        dsa.set_cp_fuse(4, world=32)
+        dsa.set_cp_fuse(4)
+    with pytest.raises(AssertionError):
+        dsa.set_cp_fuse(5, world=32)
     dsa.set_cp_fuse(3, rows=((16, 4), (24, 4)), world=32)
-    assert dsa.CP_FUSE == 3 and dsa.CP_SITE_WORLD == 32 and site == [1] and built[-1] == 1
+    assert dsa.CP_FUSE == 3 and dsa.CP_SITE_WORLD == 32 and site == [1] and built[-1] == 1 and site2 == []
     dsa.set_cp_fuse(2, rows=((16, 4), (24, 4)))
     assert dsa.CP_FUSE == 2 and dsa.CP_SITE_WORLD == 32 and site == [1]  # the site only at level 3
     dsa.CP_SITE_WORLD = 16
     dsa.set_cp_fuse(3, rows=((16, 4), (24, 4)))  # the engine's form: the world set beside ARENA_CP
-    assert dsa.CP_FUSE == 3 and dsa.CP_SITE_WORLD == 16 and site == [1, 1]
+    assert dsa.CP_FUSE == 3 and dsa.CP_SITE_WORLD == 16 and site == [1, 1] and site2 == []
+    # plan 53: level 4 builds level 3's site (the self-test's and the ladder's f3) and then the re-pipelined one
+    dsa.set_cp_fuse(4, rows=((16, 4), (24, 4)), world=32)
+    assert dsa.CP_FUSE == 4 and dsa.CP_SITE_WORLD == 32 and site == [1, 1, 1] and site2 == [1]
     dsa.set_cp_fuse(0)
 
 
