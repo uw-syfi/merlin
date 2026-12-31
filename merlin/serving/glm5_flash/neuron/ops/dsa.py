@@ -1415,6 +1415,21 @@ def use_arena_union_kernel(fn):
 # kernel (`prefill_long_kernels` not run: a host without nki) the torch front serves, as before.
 PREFILL_FRONT_LONG = True
 PREFILL_FRONT_LONG_MIN_C = 32768  # buckets below this keep the torch front (module constant; tests lower it)
+# Issue #148: phase 2 of the fused front with its radix bits 30 .. 16 on GpSimd `nisa.topk`'s 512 candidates per row
+# (`dsa_prefill_front_long(topk=1)`; bitwise the same mask: device at nr 64 / 128 / 256 and P 8192 .. 262144) at P >=
+# PREFILL_FRONT_TOPK_MIN_P wherever its layout exists (`front_long_topk_ok`: P <= 516096, i.e. not the 2M bucket).
+# Device (one LNC2 core): -7 to -11 % at P >= 32768 (C >= 128k), neutral to +18 % below (the layout's >= 16
+# partitions per row leave W = P / 16 pools per partition), hence the threshold. dsa.md "Issue #148".
+PREFILL_FRONT_TOPK = True
+PREFILL_FRONT_TOPK_MIN_P = 32768
+
+
+def front_long_topk(P: int, nr: int) -> bool:
+    """The fused front at P pools / nr rows runs its topk prefilter (PREFILL_FRONT_TOPK, P >= PREFILL_FRONT_TOPK_MIN_P
+    and the layout exists)."""
+    from .dsa_prefill_front_long_nki import front_long_topk_ok
+
+    return bool(PREFILL_FRONT_TOPK) and P >= PREFILL_FRONT_TOPK_MIN_P and front_long_topk_ok(P, nr, PREFILL_PROGS)
 
 
 def _make_prefill_front_long():
@@ -1485,13 +1500,14 @@ def prefill_front_long(q_rows, w_rows, pk, base, pos_rows, P: int, debug: bool =
     from .dsa_prefill_front_long_nki import front_long_layout
 
     nr = q_rows.shape[0]
-    lay = front_long_layout(P, nr, PREFILL_PROGS)
+    tk = front_long_topk(P, nr)
+    lay = front_long_layout(P, nr, PREFILL_PROGS, topk=int(tk))
     Ppad = lay["Ppad"]
     pkc = arena_pk_ctx(pk, base.reshape(-1)[:1], Ppad)[0].contiguous()  # [Ppad, 128] bf16 (pages past P: invisible)
     args = (q_rows.reshape(nr, IDX_HEADS, IDX_DIM).to(torch.bfloat16).contiguous(),
             w_rows.reshape(nr, IDX_HEADS).to(torch.float32).contiguous(), pkc,
             front_long_aux(pos_rows.reshape(nr), lay, P))
-    kw = dict(n_pools=P, debug=int(debug), **({"rows_t": 1} if rows_t else {}))
+    kw = dict(n_pools=P, debug=int(debug), **({"rows_t": 1} if rows_t else {}), **({"topk": 1} if tk else {}))
     if _PREFILL_FRONT_LONG_OVERRIDE is not None:
         out = _PREFILL_FRONT_LONG_OVERRIDE(*args, **kw)
     elif _PREFILL_FRONT_LONG is None:
