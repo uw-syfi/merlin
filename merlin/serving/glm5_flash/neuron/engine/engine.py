@@ -956,9 +956,9 @@ class Engine:
         self.wm, self.mpools = None, ()
         if ecfg.mtp_fill:  # gpu-mtp plan 4: the MTP layer (checkpoint layers.45) and its DSA caches (engine/spec.py;
             # plan 10: also on the prefill-only layout, which fills them without verify state)
-            assert ecfg.mtp_k in (1, 3), ("MTP k: the KDA chain kernels serve k = 1 (pairs) and k = 3 (chains of 4)", ecfg.mtp_k)
+            assert ecfg.mtp_k in (1, 2, 3), ("MTP k: the KDA chain kernels serve chains of k + 1 = 2, 3 or 4", ecfg.mtp_k)
             from . import spec
-
+            kda.build_chain(ecfg.mtp_k)  # uc-c64 plan 14: k 2's chain-of-3 kernel (nothing at k 1 / 3)
             spec.load(self, ck)
         self.weight_bytes = _tree_bytes(self.w) + _tree_bytes(self.w_head) + _tree_bytes([self.wm, getattr(self, "w_vp", None)])
         self.log(f"weights loaded in {time.time() - t0:.0f} s ({self.weight_bytes / 1e9:.2f} GB on device)")

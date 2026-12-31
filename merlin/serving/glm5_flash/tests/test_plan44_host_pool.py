@@ -469,6 +469,8 @@ def test_only_the_prefill_pool_profile_sets_the_pool(monkeypatch):
                           strict=True, spec=None, continuous=True, prefix=cfg)
     assert (sc.cache.host_bytes, sc.cache.host_pool_bytes, sc.cache.dp) == (32 * 2 ** 30, 64 * 2 ** 30, 4)
     for name, q in S.PROFILES.items():
+        if name in S.K1_PROFILES + S.K2_PROFILES:  # (uc-c64 plans 1, 14: tests/test_k{1,2}_profiles.py)
+            continue
         if name in ("AGENTX_UC_C32_PD_P", "AGENTX_UC_C64_PD_P"):  # (C64's: tests/test_agentx_uc_c64.py)
             continue
         assert q.host_pool_gb is None, name

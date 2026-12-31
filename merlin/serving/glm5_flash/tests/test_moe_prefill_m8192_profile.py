@@ -29,6 +29,7 @@ from merlin.serving.glm5_flash.service import selftest  # noqa: E402
 from merlin.serving.glm5_flash.service import settings as S  # noqa: E402
 
 ON = "AGENTX_UC_C64_PD_P"
+ALL_ON = (ON, S.K1_PROFILES[1], S.K2_PROFILES[1])  # and the k 1 and k 2 prefill pools, which inherit it
 NAMES = ["moe_prefill_m8192_bf16", "moe_prefill_m8192_bf16_pad", "moe_prefill_m8192_bf16_hot"]
 MODEL_DIR = os.environ.get("GLM_MODEL_DIR", "/model")
 
@@ -42,8 +43,8 @@ def restore_table():
 
 def test_profiles_and_engine_config():
     for name, p in S.PROFILES.items():
-        assert p.moe_prefill_m8192_bf16 == (name == ON), name
-        assert S.engine_config(prof=p).moe_prefill_m8192_bf16 == (name == ON), name
+        assert p.moe_prefill_m8192_bf16 == (name in ALL_ON), name
+        assert S.engine_config(prof=p).moe_prefill_m8192_bf16 == (name in ALL_ON), name
     e, c32 = (S.engine_config(prof=S.PROFILES[n]) for n in (ON, "AGENTX_UC_C32_PD_P"))
     assert dataclasses.replace(e, moe_prefill_m8192_bf16=False) == c32
     assert e.dp * max(e.prefill_buckets) == 8192 and e.expert_scales == "block"

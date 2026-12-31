@@ -44,12 +44,15 @@ def test_profile_table():
         {"R1", "TRN2_1CHIP"} | {f"C{n}" for n in NS} | {"AGENTX_C22", "AGENTX_C1", "AGENTX_UC_C32", "AGENTX_UC_C16",
                                                          "AGENTX_UC_C1", "AGENTX_UC_PD_PREFILL", "AGENTX_UC_C32_D"}
         | {"AGENTX_UC_C32_COLO", "AGENTX_UC_C32_PD_P", "AGENTX_UC_C32_PD_D"}  # glm-agentx-uc-c32 plan 15 (P/D)
-        | {"AGENTX_UC_C64", "AGENTX_UC_C64_PD_P", "AGENTX_UC_C64_PD_D"}  # 64 lanes, its pools (tests/test_agentx_uc_c64.py)
+        | {"AGENTX_UC_C64_K3", "AGENTX_UC_C64_PD_P", "AGENTX_UC_C64_PD_D"}  # 64 lanes, its pools (tests/test_agentx_uc_c64.py)
+        | set(S.K1_PROFILES + S.K2_PROFILES)  # at MTP k 1, and AGENTX_UC_C64 at k 2 (tests/test_k{1,2}_profiles.py)
     ) and S.PROFILE == "R1"
     r1 = S.PROFILES["R1"]
     assert r1.concurrency is None and r1.rows_per_group is None and r1.decode_buckets == S.DECODE_BUCKETS == (8, 16)
     for name, p in S.PROFILES.items():
         assert p.name == name
+        if name in S.K1_PROFILES + S.K2_PROFILES:
+            continue
         if name == "TRN2_1CHIP":
             assert (p.replicas, p.world, p.tp) == (1, 4, 2) and p.replicas * p.world == 4
             assert p.slots == 5 and p.rows_per_group == 4 and p.decode_buckets == (4, 8)
@@ -60,7 +63,7 @@ def test_profile_table():
             assert p.slots == 3 and p.mtp_k == 3 and p.chunk == 4096
             assert p.concurrency == 1 and p.rows_per_group == 1 and p.decode_buckets == (1,)
             continue
-        if name in S.PROFILES["AGENTX_UC_C32"].pd + S.PROFILES["AGENTX_UC_C64"].pd:  # glm-agentx-uc-c32 plan 15: an 8P:8D pool (one 32-rank replica)
+        if name in S.PROFILES["AGENTX_UC_C32"].pd + S.PROFILES["AGENTX_UC_C64_K3"].pd:  # glm-agentx-uc-c32 plan 15: an 8P:8D pool (one 32-rank replica)
             assert (p.replicas, p.world, p.tp) == (1, 32, 8) and p.decode_layout in ("pd_prefill", "pd_decode")
             assert p.mtp_k == 3 and p.continuous and p.cmax == 1048576 and not p.pd and p.numa_place
             continue
@@ -297,7 +300,8 @@ def test_profile_mtp_default(monkeypatch):
     k3 = {"C1", "C8", "C16", "C32"}
     assert all(S.PROFILES[n].mtp_k == 3 for n in k3)
     assert all(p.mtp_k == 1 for n, p in S.PROFILES.items() if n not in k3 and not n.startswith("AGENTX"))
-    assert all(p.mtp_k == 3 for n, p in S.PROFILES.items() if n.startswith("AGENTX"))  # AgentX stage 0: k 3
+    assert all(p.mtp_k == (1 if n in S.K1_PROFILES else 2 if n in S.K2_PROFILES else 3)  # AgentX stage 0: k 3
+               for n, p in S.PROFILES.items() if n.startswith("AGENTX"))
     old = S.MTP_K
     try:
         monkeypatch.delenv("GLM_MTP", raising=False)

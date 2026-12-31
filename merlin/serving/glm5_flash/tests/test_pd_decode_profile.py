@@ -65,6 +65,8 @@ def test_other_profiles_unchanged(k3):
     and their warm shapes are those of the parent's rule (AGENTX_UC_C32: prefill shapes, then its 16-row verify at its
     5 buckets and the plain decode shape)."""
     for name, p in S.PROFILES.items():
+        if name in S.K1_PROFILES + S.K2_PROFILES:  # (uc-c64 plans 1, 14: tests/test_k{1,2}_profiles.py)
+            continue
         if name in (D, "AGENTX_UC_C32_PD_D", "AGENTX_UC_C64_PD_D"):  # (plan 15's decode pool: this replica capped at 16 | 24 rows)
             continue
         e = S.engine_config(prof=p)
@@ -120,6 +122,8 @@ def test_new_width_cases_register_for_the_d_profile_only(k3):
     assert "B_ch > _dsa.CP_SELECT_MAX_ROWS and _dsa.cp_select_uses_kernel(B_ch, pl_ch, cpw)" in src
     assert "cases = [c for c in cases if pd_decode_case(c)]" in src
     for name, p in S.PROFILES.items():
+        if name in S.K1_PROFILES + S.K2_PROFILES:  # (uc-c64 plans 1, 14: tests/test_k{1,2}_profiles.py)
+            continue
         e = S.engine_config(prof=p)
         ms = sorted({e.dp * B for B in e.spec_rows}) if e.dp_spec else []
         mid = [m for m in ms if moe.BLOCK_MAX_M < m < moe.ACTIVE_MAX_M]

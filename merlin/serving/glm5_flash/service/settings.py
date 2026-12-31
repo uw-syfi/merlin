@@ -546,9 +546,48 @@ PROFILES["AGENTX_UC_C64_PD_D"] = replace(PROFILES["AGENTX_UC_C32_PD_D"], name="A
                                          lm_head_vp=1)  # plan 6
 # glm-agentx-uc-c64: AGENTX_UC_C32's deployment at bench_concurrency 64, on a prefill and a decode pool of its own (each
 # C32's layout and warm shapes). The pools seat 32 prefills (8 per DP group) and 24 decodes (6 per DP group); the other
-# lanes' requests wait in the pools' queues, which have no timeout.
-PROFILES["AGENTX_UC_C64"] = replace(PROFILES["AGENTX_UC_C32"], name="AGENTX_UC_C64", concurrency=64,
-                                    pd=("AGENTX_UC_C64_PD_P", "AGENTX_UC_C64_PD_D"))
+# lanes' requests wait in the pools' queues, which have no timeout. MTP k 3: more tok/s per user than AGENTX_UC_C64_K1 and
+# AGENTX_UC_C64 below, fewer tok/s per chip (simulated, plans 13 and 14).
+PROFILES["AGENTX_UC_C64_K3"] = replace(PROFILES["AGENTX_UC_C32"], name="AGENTX_UC_C64_K3", concurrency=64,
+                                       pd=("AGENTX_UC_C64_PD_P", "AGENTX_UC_C64_PD_D"))
+# AGENTX_UC_C64_K1 (plans 1 and 13; the task's profile before plan 14): AGENTX_UC_C64_K3 at MTP k 1, 12 decode seats per DP
+# group (48 for the pool) in the same 16 / 24 verify rows (8 / 12 requests of 2 rows; the same M 64 / 96 routed MoE).
+# Both pools are AGENTX_UC_C64_K3's own (`replace`), so whatever its pools gain is theirs too (plan 2's host tier and its
+# reserve, plan 6's lm_head_vp, plan 7's prefill MoE); the fields below are k 1's.
+# - The pools' k must agree (pd_router), and GLM_MTP is one value per deployment (`apply_profile_mtp`).
+# - D's arena: 150 pages per rank (j5: 1.438 GiB free with it, at site level 2, without import traffic). A
+#   rank with less than 0.5 GiB free after warm-up stops the start (plan 10's probe; the hand-off staging is allocated).
+# - The NKI combine: at every (rows, bucket): each passed the compile gate on k 1's own regions (no NCC code, no kernel
+#   spill, perf-sim over the verify iteration not slower than with the XLA combine; ops/dsa.md has the table).
+# - P's host tier: AGENTX_UC_C64_PD_P's (plan 17).
+AGENTX_UC_C64_K1_SEATS = 12
+AGENTX_UC_C64_K1_ARENA_PAGES = 150
+AGENTX_UC_C64_K1_CP_COMBINE_BUCKETS = tuple((B, 131072 * i) for B in (16, 24) for i in range(1, 9))
+K1_PROFILES = ("AGENTX_UC_C64_K1", "AGENTX_UC_C64_K1_PD_P", "AGENTX_UC_C64_K1_PD_D")
+PROFILES[K1_PROFILES[1]] = replace(PROFILES[PROFILES["AGENTX_UC_C64_K3"].pd[0]], name=K1_PROFILES[1], mtp_k=1)
+PROFILES[K1_PROFILES[2]] = replace(PROFILES[PROFILES["AGENTX_UC_C64_K3"].pd[1]], name=K1_PROFILES[2], mtp_k=1,
+                                   rows_per_group=AGENTX_UC_C64_K1_SEATS, slots=AGENTX_UC_C64_K1_SEATS + 1,
+                                   arena_tokens=AGENTX_UC_C64_K1_ARENA_PAGES * 2048,
+                                   dsa_cp_combine_buckets=AGENTX_UC_C64_K1_CP_COMBINE_BUCKETS, min_free_hbm_gb=0.5)
+PROFILES[K1_PROFILES[0]] = replace(PROFILES["AGENTX_UC_C64_K3"], name=K1_PROFILES[0], mtp_k=1, pd=K1_PROFILES[1:])
+# AGENTX_UC_C64, the profile the task serves (plan 14): AGENTX_UC_C64_K3 at MTP k 2 (3 verify rows per request), 8 decode
+# seats per DP group (32 for the pool) in 24 verify rows. As at k 1, both pools are AGENTX_UC_C64_K3's own; the fields
+# below are k 2's.
+# - 24 rows only: 16 is not a multiple of 3 rows, and 12 rows do not fit the first region (it reduce-scatters the verify
+#   rows over TP 8). Fewer live requests run the 24-row iteration with dead rows.
+# - D's arena: 130 pages per rank (k 1's 150 hold 12 seats). KDA slots: 9 + 8 x 2 = 25, as at k 1 and k 3.
+# - The NKI combine: at every bucket (each passed the compile gate on k 2's own regions: ops/dsa.md).
+AGENTX_UC_C64_K2_SEATS = 8
+AGENTX_UC_C64_K2_ARENA_PAGES = 130
+AGENTX_UC_C64_K2_CP_COMBINE_BUCKETS = tuple((24, 131072 * i) for i in range(1, 9))
+K2_PROFILES = ("AGENTX_UC_C64", "AGENTX_UC_C64_K2_PD_P", "AGENTX_UC_C64_K2_PD_D")
+PROFILES[K2_PROFILES[1]] = replace(PROFILES[K1_PROFILES[1]], name=K2_PROFILES[1], mtp_k=2)
+PROFILES[K2_PROFILES[2]] = replace(PROFILES[PROFILES["AGENTX_UC_C64_K3"].pd[1]], name=K2_PROFILES[2], mtp_k=2,
+                                   spec_rows=(24,), dsa_cp_fuse_rows=(24,), rows_per_group=AGENTX_UC_C64_K2_SEATS,
+                                   slots=AGENTX_UC_C64_K2_SEATS + 1,
+                                   arena_tokens=AGENTX_UC_C64_K2_ARENA_PAGES * 2048,
+                                   dsa_cp_combine_buckets=AGENTX_UC_C64_K2_CP_COMBINE_BUCKETS, min_free_hbm_gb=0.5)
+PROFILES[K2_PROFILES[0]] = replace(PROFILES["AGENTX_UC_C64_K3"], name=K2_PROFILES[0], mtp_k=2, pd=K2_PROFILES[1:])
 PD_ROLES = ("prefill", "decode")  # the pools of a Profile.pd deployment, in order (pool k on the k-th 32 cores' chips)
 PROFILE_ENV = "GLM_PROFILE"  # set by the frontend from `--profile` for its rank processes
 
@@ -612,7 +651,7 @@ DECODE_PIPELINE = os.environ.get("GLM_DECODE_PIPELINE", "1") != "0"
 # c16-mtp plan 1: GLM_MTP=<k> (0: the plain engine; 1, the default: k = 1; 3: the k = 3 verify, chains of 4 rows,
 # c8-mtp plan 1's KDA chain kernel and chained drafts)
 MTP_K = int(os.environ.get("GLM_MTP", "") or "1")
-assert MTP_K in (0, 1, 3), ("GLM_MTP: 0, 1 or 3", MTP_K)
+assert MTP_K in (0, 1, 2, 3), ("GLM_MTP: 0, 1, 2 or 3", MTP_K)
 
 
 def apply_profile_mtp(name: str) -> int:
@@ -622,7 +661,7 @@ def apply_profile_mtp(name: str) -> int:
     if not os.environ.get("GLM_MTP", ""):
         os.environ["GLM_MTP"] = str(PROFILES[name].mtp_k)
     MTP_K = int(os.environ["GLM_MTP"])
-    assert MTP_K in (0, 1, 3), ("GLM_MTP: 0, 1 or 3", MTP_K)
+    assert MTP_K in (0, 1, 2, 3), ("GLM_MTP: 0, 1, 2 or 3", MTP_K)
     return MTP_K
 MTP_ACCEPT = os.environ.get("GLM_MTP_ACCEPT", "") or "real"
 MTP_AL_TABLE_DEFAULT = {"1": 1.86, "2": 2.52, "3": 3.0, "4": 3.35, "5": 3.6, "6": 3.79, "7": 3.93, "8": 3.99}
@@ -887,12 +926,12 @@ def engine_config(world: int | None = None, tp: int | None = None, prof: Profile
                         arena_cp=prof.arena_cp if prof.arena_tokens else 1,  # the profile's stripe width
                         dsa_cp_fuse=prof.dsa_cp_fuse if prof.arena_tokens and prof.arena_cp > 1 else 0,
                         dsa_cp_fuse_rows=tuple(prof.dsa_cp_fuse_rows) if prof.arena_tokens and prof.arena_cp > 1
-                        and prof.dsa_cp_fuse >= 2 and MTP_K == 3 else (),  # plan 9 step 3 (k 3: the self-tested blocks)
+                        and prof.dsa_cp_fuse >= 2 and (MTP_K == 3 or MTP_K == prof.mtp_k in (1, 2)) else (),  # plan 9
                         # plan 56: the NKI combine at its gated buckets (C64_PD_D: "nki"; CP-striped arenas only)
                         dsa_cp_combine=prof.dsa_cp_combine if prof.arena_tokens and prof.arena_cp > 1 else "xla",
                         dsa_cp_combine_buckets=tuple((int(B), int(C)) for B, C in prof.dsa_cp_combine_buckets)
                         if prof.arena_tokens and prof.arena_cp > 1 else (),
-                        lm_head_vp=int(prof.lm_head_vp) if prof.arena_tokens and MTP_K in (1, 3) else 0,  # c64 plan 6
+                        lm_head_vp=int(prof.lm_head_vp) if prof.arena_tokens and MTP_K in (1, 2, 3) else 0,  # plan 6
                         kda_snaps=kda_snaps(prof), small_prefill=small_prefill(prof),
                         small_from_ctx=prof.small_from_ctx, expert_scales=prof.expert_scales,
                         moe_prefill_m8192_bf16=prof.moe_prefill_m8192_bf16,

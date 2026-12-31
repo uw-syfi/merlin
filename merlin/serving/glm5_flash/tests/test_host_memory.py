@@ -15,7 +15,7 @@ from merlin.serving.glm5_flash.service.prefix_cache import PAGE, PrefixCache
 from merlin.serving.glm5_flash.tests import test_plan44_host_pool as P44
 
 GIB = 2 ** 30
-DEP, P = "AGENTX_UC_C64", "AGENTX_UC_C64_PD_P"
+DEP, P = S.K1_PROFILES[:2]
 KEPT = int(S.HOST_KEEP_GB * 32)  # GiB of freed tier memory the pool keeps
 POOL = int(S.AGENTX_UC_C64_PD_P_HOST_POOL_GB)  # (the tests follow the profile's size)
 NODES = (1, 1, 0, 0)
@@ -224,7 +224,7 @@ def test_every_c64_deployment_has_the_node_budgets_and_c32_keeps_its_tier():
             p, seen = S.PROFILES[prof.pd[0]], seen + 1
             assert (p.host_pool_gb, p.host_node_gb, p.host_tier_gb) == (POOL, POOL / 2, POOL / 16), name
             assert (p.host_reserve_gb, p.host_ready_gb) == (400.0, 200.0), name
-    assert seen
+    assert seen >= 2
     c = S.PROFILES["AGENTX_UC_C32_PD_P"]
     assert (c.host_pool_gb, c.host_node_gb, c.host_tier_gb, c.host_ready_gb) == (512.0, None, 32.0, None)
 

@@ -42,6 +42,8 @@ def test_profile_levels():
 
     assert set(FUSED) <= set(S.PROFILES)
     for name, p in S.PROFILES.items():
+        if name in S.K1_PROFILES + S.K2_PROFILES:  # (uc-c64 plans 1, 14: tests/test_k{1,2}_profiles.py)
+            continue
         assert p.dsa_cp_fuse == FUSED.get(name, 0), name
         assert tuple(p.dsa_cp_fuse_rows) == FUSED_ROWS.get(name, ()), name
         if not p.dsa_cp_fuse:
@@ -72,6 +74,8 @@ def test_profile_levels():
 def test_engine_config_carries_level(monkeypatch):
     monkeypatch.setattr(S, "MTP_K", 3)  # (the frontend's apply_profile_mtp: GLM_MTP = the AgentX profiles' k)
     for name, p in S.PROFILES.items():
+        if name in S.K1_PROFILES + S.K2_PROFILES:  # (uc-c64 plans 1, 14: tests/test_k{1,2}_profiles.py)
+            continue
         e = S.engine_config(prof=p)
         assert e.dsa_cp_fuse == FUSED.get(name, 0), name
         assert e.dsa_cp_fuse_rows == FUSED_ROWS.get(name, ()), name
@@ -139,6 +143,8 @@ def test_selftest_cases_from_level(monkeypatch, r2_table):
                   **{d: tuple((B, C) for B in (16, 24) for C in PD_D_BUCKETS)
                      for d in ("AGENTX_UC_C32_PD_D", "AGENTX_UC_C64_PD_D")}}
     for name, p in S.PROFILES.items():
+        if name in S.K1_PROFILES + S.K2_PROFILES:  # (uc-c64 plans 1, 14: tests/test_k{1,2}_profiles.py)
+            continue
         e = S.engine_config(prof=p)
         assert ST.cp_decode_fuse_buckets(e) == want.get(name, ()), name
         assert ST.cp_decode_fuse_cases(e) == want_cases.get(name, ()), name
@@ -146,6 +152,8 @@ def test_selftest_cases_from_level(monkeypatch, r2_table):
         assert ST.cp_decode_fuse_cases(dataclasses.replace(e, dsa_cp_fuse=0)) == (), name
     # plan 40 step 2: the one-program site's bitwise cases (level 3 vs 2) at D's smallest / largest site buckets
     for name, p in S.PROFILES.items():
+        if name in S.K1_PROFILES + S.K2_PROFILES:  # (uc-c64 plans 1, 14: tests/test_k{1,2}_profiles.py)
+            continue
         e = S.engine_config(prof=p)
         want_site = tuple((B, C) for B in (16, 24) for C in (262144, 1048576)) if name.endswith("_PD_D") else ()
         assert ST.cp_site_cases(e) == want_site, (name, ST.cp_site_cases(e))

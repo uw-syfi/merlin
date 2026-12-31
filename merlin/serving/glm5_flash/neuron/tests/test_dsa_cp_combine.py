@@ -450,6 +450,8 @@ def test_profile_plumbing(monkeypatch):
     monkeypatch.setattr(S, "MTP_K", 3)  # (the frontend's apply_profile_mtp: GLM_MTP = the AgentX profiles' k)
 
     for name, prof in S.PROFILES.items():
+        if name in S.K1_PROFILES + S.K2_PROFILES:  # (uc-c64 plans 1, 14: tests/test_k{1,2}_profiles.py)
+            continue
         assert prof.dsa_cp_combine == ("nki" if name == "AGENTX_UC_C64_PD_D" else "xla"), name
         assert bool(prof.dsa_cp_combine_buckets) == (name == "AGENTX_UC_C64_PD_D"), name
     d = S.PROFILES["AGENTX_UC_C64_PD_D"]

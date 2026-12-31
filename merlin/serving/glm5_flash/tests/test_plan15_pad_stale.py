@@ -16,7 +16,7 @@ from merlin.serving.glm5_flash.service import selftest as ST
 from merlin.serving.glm5_flash.service import selftest_pad as SP
 from merlin.serving.glm5_flash.service import settings as S
 
-POOLS = ("AGENTX_UC_C32_PD_P",)
+POOLS = ("AGENTX_UC_C64_K2_PD_P", "AGENTX_UC_C32_PD_P")
 
 
 class Toy:
@@ -80,7 +80,7 @@ def test_the_cases_join_the_determinism_test_and_its_codes(monkeypatch):
     for kind in ST.KINDS:
         assert ST.exit_code(name, kind) == ST.exit_code("determinism_prefill", kind)
     assert ST.tol_of(name) == 0.0 and ST.tol_of("dsa_arena") == ST.TOL
-    assert SP.shapes(S.engine_config(prof=S.PROFILES["AGENTX_UC_C32_PD_D"])) == []  # (it never prefills)
+    assert SP.shapes(S.engine_config(prof=S.PROFILES["AGENTX_UC_C64_K2_PD_D"])) == []  # (it never prefills)
 
 
 def test_local_valid():
@@ -125,7 +125,7 @@ def test_points_follow_one_fill():
     assert [p[2] for p in pts] == sorted(p[2] for p in pts) and pts[-1][2] == 524288
     assert set(PS.MASK_SHAPES) <= {p[:2] for p in pts} and not dsa.union_t_on(PS.SCAN[1])
     assert 2048 * ecfg.arena_cp + pts[-1][2] + 2048 <= ecfg.arena_tokens * ecfg.arena_cp
-    assert ecfg.spec_n == PS.K + 1 and ecfg.kda_snaps == 2 and SP.shapes(ecfg)
+    assert ecfg.spec_n == 3 and ecfg.kda_snaps == 2 and SP.shapes(ecfg)
 
 
 def test_the_text_comes_from_files_and_part_2_needs_it(tmp_path, monkeypatch, capsys):
@@ -156,15 +156,15 @@ def test_the_text_comes_from_files_and_part_2_needs_it(tmp_path, monkeypatch, ca
 
 
 def test_the_wave_ends_in_mixed_blocks_past_the_scan():
-    w = PS.wave(24)
-    assert len(w) == 24 and w == PS.wave(24)
+    w = PS.wave(32)
+    assert len(w) == 32 and w == PS.wave(32)
     for full, cut, segs in w:
         assert full * 2048 >= 32768 and 0 < cut < 2048 and cut % 128
         assert len(segs) * 4096 >= full * 2048 + cut + 2 and len(set(segs)) == len(segs)
     ecfg = PS.hybrid_config(S)
     P = PS.ROWS // ecfg.spec_n
     per = [sum((f + 1) * 2048 + 4 * 2048 * ecfg.arena_cp for f, _, _ in w[g::4]) for g in range(4)]
-    assert P * 4 == 24 and max(per) <= ecfg.arena_tokens * ecfg.arena_cp
+    assert P * 4 == 32 and max(per) <= ecfg.arena_tokens * ecfg.arena_cp
 
 
 OK = dict(union=True, graphs=0, repeat=[], contents=True, full=[], fixed=[], grown=["kda"])
@@ -315,12 +315,12 @@ def test_every_request_has_pages_and_the_group_it_was_given(moved):
     reqs = [[1] * (full * 2048 + cut + 2) for full, cut, _ in PS.wave(n)]
     got = {}
     for cont in (True, False):
-        s = ReplicaScheduler(ecfg, S.EOS_IDS, chunk=2048, max_rows=8, spec=dict(mode="real", al=1.0, k=PS.K), continuous=cont)
+        s = ReplicaScheduler(ecfg, S.EOS_IDS, chunk=2048, max_rows=8, spec=dict(mode="real", al=1.0, k=2), continuous=cont)
         s.apply_events([("add", r, reqs[r], 256, True) for r in PS.admission(n, ecfg.dp, moved)])
         got[cont] = s
     s = got[True]
     ext = PS.check_extents(s.groups, moved, s.gran, s.arena, 256 + PS.K)
-    assert sorted(x[0] for g in ext for x in g) == list(range(n)) and all(len(g) == 6 for g in ext)
+    assert sorted(x[0] for g in ext for x in g) == list(range(n)) and all(len(g) == 8 for g in ext)
     assert all(x.slot == x.rid // ecfg.dp + 1 for g in s.groups for x in g)
     with pytest.raises(RuntimeError, match="runs in group"):
         PS.check_extents(s.groups, moved + 1, s.gran, s.arena, 256)

@@ -115,7 +115,7 @@ def r_spec_mtp_vp(vids, g_all, gidx, st, stc, nv, slots, a_in, use_in, streams, 
         vf = vr.index_select(0, first)
 
         def rows(v):  # [P] -> [B]: block i's value on row n i, 0 on the block's other rows (masked: slot 0, n_valid 0)
-            return torch.where(is_first, v.to(i32).view(P, 1).expand(P, n).reshape(B), zi)
+            return torch.where(is_first, v.to(i32).view(P, 1).expand(P, n).reshape(B), zi) if n != 3 else rows3(v, P)
 
         for j in range(2, k + 1):
             pos = base + (j - 1)
@@ -150,3 +150,16 @@ def launch_head(eng, streams, pend):
 
 def vrows(eng, B: int):
     return eng._staged(("spec_vrows", B), tuple(eng.group * B + j for j in range(B)))
+
+
+def rows3(v, P: int):
+    """`r_spec_mtp_vp`'s rows() at n = 3 (k 2): [P] -> [3 P] int32, block i's value on row 3 i and 0 on its other rows, by
+    concatenation instead of a select. The same values; what differs is the compiled code. The chained pass's
+    positions and arena bases are read by both cores of a rank (the scatter's row indices) and by the DSA site's NKI
+    kernel, so the compiler keeps them in shared HBM: one core writes, a CoreBarrier, the other core reads. As selects
+    at n = 3 (2.33's neuronx-cc) that CoreBarrier came BEFORE the write in 7 of the 8 buckets, so core 1 read what the
+    previous program had left there and scattered the latent out of bounds (glm-agentx-uc-c64 j25: only odd cores) or
+    onto another page. `bench/barrier_scan.py` finds it in the compiler's output; the compile gate runs it on every
+    module, and neuron/tests/test_k2_draft_barriers.py on this region at every bucket."""
+    v = v.to(torch.int32).view(P, 1)
+    return torch.cat([v, torch.zeros(P, 2, dtype=torch.int32, device=v.device)], 1).reshape(3 * P)

@@ -152,7 +152,7 @@ def test_numa_maps():
 
 
 def test_limits_of_the_served_profile():
-    p, nodes = S.PROFILES["AGENTX_UC_C64_PD_P"], [1, 1, 0, 0]
+    p, nodes = S.PROFILES[S.K1_PROFILES[1]], [1, 1, 0, 0]
     assert B.limit(p, [0, 1], nodes) == {1: POOL / 2} and B.limit(p, [0, 1, 2, 3], nodes) == {0: POOL / 2, 1: POOL / 2}
     import dataclasses
 

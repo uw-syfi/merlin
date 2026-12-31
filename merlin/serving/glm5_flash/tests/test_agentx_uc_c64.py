@@ -1,4 +1,5 @@
-"""glm-agentx-uc-c64: AGENTX_UC_C64 is AGENTX_UC_C32's 8P:8D deployment at bench_concurrency 64.
+"""glm-agentx-uc-c64: AGENTX_UC_C64_K3 is AGENTX_UC_C32's 8P:8D deployment (MTP k 3) at bench_concurrency 64. The served
+AGENTX_UC_C64 is its k 2 form (tests/test_k2_profiles.py, test_k2_sched.py).
 
 - the profile, its /config, and what each deployment launches (every pool's engine config, warm shapes, prefix-cache
   config and rank environment): equal to C32's but for the prefill pool's host prefix tier (plan 17: 768 GiB, 48 GiB
@@ -25,7 +26,7 @@ from merlin.serving.glm5_flash.service import settings as S
 from merlin.serving.glm5_flash.sim.agentx_harness import ENTRIES
 from merlin.serving.glm5_flash.sim.cost_model import Glm5CostConfig
 
-C64, C32 = "AGENTX_UC_C64", "AGENTX_UC_C32"
+C64, C32 = "AGENTX_UC_C64_K3", "AGENTX_UC_C32"
 C64_P, C32_P = "AGENTX_UC_C64_PD_P", "AGENTX_UC_C32_PD_P"
 D64, D32 = "AGENTX_UC_C64_PD_D", "AGENTX_UC_C32_PD_D"
 GIB = 2 ** 30
@@ -117,7 +118,8 @@ def test_host_memory_line(tmp_path, monkeypatch):
     monkeypatch.setenv("GLM_HOST_TIER_GB", "0")  # (tier off: nothing to hold)
     assert S.host_memory_check(p, 0) is None
     monkeypatch.delenv("GLM_HOST_TIER_GB")
-    assert all(S.host_memory_check(q, 0) is None for n, q in S.PROFILES.items() if n != C64_P)
+    assert all(S.host_memory_check(q, 0) is None for n, q in S.PROFILES.items()
+               if n not in (C64_P, S.K1_PROFILES[1], S.K2_PROFILES[1]))  # (the same tier)
     f = tmp_path / "meminfo"
     f.write_text("MemTotal:  3 kB\nMemAvailable:    2 kB\n")
     assert S.mem_available_bytes(str(f)) == 2048
