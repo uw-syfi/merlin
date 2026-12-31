@@ -125,7 +125,8 @@ def test_c16_profile_is_c32s_engine_at_16_lanes():
     config, so the same warm-up cases, NEFFs and HBM plan (and the same warm-up stall bound, host tier and step
     prices)."""
     c16, c32 = S.PROFILES["AGENTX_UC_C16"], S.PROFILES["AGENTX_UC_C32"]
-    assert dataclasses.replace(c16, name=c32.name, concurrency=32, coalesce=c32.coalesce) == c32
+    assert dataclasses.replace(c16, name=c32.name, concurrency=32, coalesce=c32.coalesce, pd=c32.pd) == c32  # (pd:
+    # glm-agentx-uc-c32 plan 15: AGENTX_UC_C32 serves as two pools; its own fields stay the colocated replica's)
     e16, e32 = S.engine_config(prof=c16), S.engine_config(prof=c32)
     assert e16 == e32 and S.warm_shapes(e16) == S.warm_shapes(e32)
     assert S.warmup_stall_s(c16) == S.warmup_stall_s(c32) and S.host_tier_bytes(c16) == S.host_tier_bytes(c32)

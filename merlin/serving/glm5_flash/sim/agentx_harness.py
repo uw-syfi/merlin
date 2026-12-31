@@ -24,6 +24,21 @@ Harness mechanics modeled (agentx-harness 1.0.13; `agentx_corpus` rebuilds the t
   routing    the frontend's content-addressed RouteTable over the prompt's 256-token blocks (`route`).
 Not modeled: request failures and retries, the harness's own dispatch latency, the chat template's ~23 extra prompt
 tokens per request (they shift the 256-token block boundaries the route table hashes; the sharing is the same).
+
+Options (glm-agentx-uc-c32 plan 13): deployment "colocated" (the profile's replicas, `Glm5SimRunner`) or "pd" (one
+prefill pool and one decode pool, `pd_runner.PDSimRunner` with a `PDConfig`); salt "tree" (the prefix cache's salt is the
+tree: every stream of a tree shares its prefixes) or "conv" (one salt per conversation stream, (tree, stream): the
+corpus' streams share no KV, the salting that reproduces j16, calibration 003c and runs/c32-miss-j31); keep_host: the
+replayed run's host-tier hit rule (`sim_runner.pin_host_hit`), plan 8's keep-on-hit (integration B onwards) or, without
+it, the consume rule of every run before plan 8. `progress_s`: the window's cumulative tok/s/chip at these times too (a
+measured run's progress lines report its harness's running totals at their block times, e.g. j16's rt).
+Calibration 006 (j74 / j75): `primer_order` (the service's arrival order of the primers sent at once: "lane", "length"
+= shortest prompt first as the client delivers them, or a measured run's order, `primer_order_of`) and `phase_duration`
+(aiperf's 930 s denominator when the grace period times out). The per-request records carry the first-token time, the
+output count, the replica and whether the request finished; `totals.per_replica` splits the busy time as a run's
+final_state replicas[] does. Calibration 007 (j95 / j96): `frontend` (ms, us per prompt token), the frontend's
+pre-submit time (the client's request_ack - request_start): a request reaches the service, and is routed, that long
+after its send (TTFT and latency still count from the send); a P/D replay's records carry each request's stage times.
 """
 
 from __future__ import annotations
@@ -42,7 +57,8 @@ from .agentx_uc import CHECKPOINT_S, GRACE_S, SYSTEM_IDLE_CAP_S, THINK_CAP_S, WI
 from .sim_runner import Glm5SimRunner, _percentile
 
 WARMUP_PER_LANE = 10  # the agentx scenario's warmup_requests_per_lane
-ENTRIES = {1: 8, 32: 48}  # the 900 s tasks' --conversation-num-dataset-entries (glm-agentx-uc-c1 / -c32)
+# the tasks' --conversation-num-dataset-entries by concurrency (glm-agentx-uc-c1 / -c32: 900 s; -c64: one hour)
+ENTRIES = {1: 8, 32: 48, 64: 393}
 TOKEN_BASE = 1000
 PAD_BASE = 1 << 30
 PRIMER, ACCEL, PROFILE = 0, 1, 2
@@ -81,9 +97,35 @@ class HarnessReplay:
     def __init__(self, prof: S.Profile, cost_model: StepCostModel, rows: list[dict], *, lanes: int, seed: int = AC.SEED,
                  window_s: float = WINDOW_S, grace_s: float = GRACE_S, warmup_per_lane: int = WARMUP_PER_LANE,
                  mtp_k: int | None = None, mtp_al: float | None = None, xmove: bool = False,
-                 snap_align: int | None = None):
-        self.runner = Glm5SimRunner(prof, cost_model=cost_model, mtp_k=mtp_k, mtp_al=mtp_al, xmove=xmove,
-                                    snap_align=snap_align)
+                 snap_align: int | None = None, salt: str = "tree", keep_host: bool = False,
+                 deployment: str = "colocated", pd: Any = None, progress_s: tuple = (), phase_duration: bool = False,
+                 primer_order: Any = None, frontend: tuple = (0.0, 0.0)):
+        kw = dict(cost_model=cost_model, mtp_k=mtp_k, mtp_al=mtp_al, xmove=xmove, snap_align=snap_align,
+                  keep_host=keep_host)
+        self.phase_duration = phase_duration
+        self.primer_order = primer_order  # `_primer_key`: None / "lane" | "length" | trace ids in send order
+        # calibration 007: the frontend's pre-submit time (ms, us per prompt token): the request reaches the service's
+        # scheduler that long after its send (the HTTP body read, the chat template and tokenizer, the route table:
+        # the client's request_ack - request_start, j74 / j75 / j95 / j96: 4-30 ms + 2.30-2.77 us per prompt token);
+        # TTFT and latency still count from the send. (0, 0): calibrations <= 006
+        self.fe_ms, self.fe_us = (float(frontend[0]), float(frontend[1]))
+        self.deliver: list[tuple[float, int, tuple]] = []  # (due, rid, (tree, turn, ids, max_tokens, salt))
+        self._primer_rank: dict[str, int] = {}
+        if primer_order not in (None, "lane", "length"):
+            for tid in primer_order:
+                self._primer_rank.setdefault(str(tid)[:8], len(self._primer_rank))
+        if deployment == "pd":
+            from .pd_runner import PDSimRunner
+
+            self.runner = PDSimRunner(prof, pd=pd, **kw)
+            self.runner.arrival_hint = self.next_send_s
+        elif deployment == "colocated":
+            self.runner = Glm5SimRunner(prof, **kw)
+        else:
+            raise ValueError(f"deployment {deployment!r}: 'colocated' | 'pd'")
+        if salt not in ("tree", "conv"):
+            raise ValueError(f"salt {salt!r}: 'tree' | 'conv'")
+        self.salt, self.deployment, self.progress_s = salt, deployment, tuple(progress_s)
         self.plans = [AC.build_plan(r) for r in rows]
         self.lanes, self.seed, self.window_s, self.grace_s = lanes, seed, window_s, grace_s
         self.quota = warmup_per_lane
@@ -106,6 +148,11 @@ class HarnessReplay:
     # ------------------------------------------------------------------------------------------------ bookkeeping
     def now(self) -> float:
         return max(r.clock.now_s for r in self.runner.replicas)
+
+    def next_send_s(self) -> float | None:
+        """The next scheduled send or frontend delivery (None: none scheduled)."""
+        t = [x[0][0] for x in (self.heap, self.deliver) if x]
+        return min(t) if t else None
 
     def push(self, tree: _Tree, sid: int, k: int, due: float) -> None:
         self.seq += 1
@@ -154,14 +201,28 @@ class HarnessReplay:
         warm = primer or self.phase != PROFILE
         out = 1 if warm else tr.osl
         ids = self.prompt(tree, tr)
-        self.runner.submit(self.rid, ids, out, arrive_s=now, safe=max(0, len(ids) - 64), salt=tree.tid,
-                           replica=self.route(tree, tr, len(ids)))
+        salt = ("conv", tree.tid, sid) if self.salt == "conv" else tree.tid
+        fe = (self.fe_ms + self.fe_us * len(ids) * 1e-3) * 1e-3
+        rep = None
+        if fe > 0.0:  # (calibration 007: delivered, and routed, after the frontend's pre-submit time)
+            heapq.heappush(self.deliver, (now + fe, self.rid, (tree, tr, ids, out, salt)))
+        else:
+            rep = self.route(tree, tr, len(ids))
+            self.runner.submit(self.rid, ids, out, arrive_s=now, safe=max(0, len(ids) - 64), salt=salt, replica=rep)
         self.meta[self.rid] = {"tree": tree.tid, "sid": sid, "k": k, "len": len(ids), "warm": warm, "primer": primer,
-                               "kind": tree.plan.streams[sid].kind, "sent": now}
+                               "kind": tree.plan.streams[sid].kind, "sent": now, "rep": rep}
         if not primer:
             tree.inflight += 1
             if sid == 0:
                 self.spawn(tree, k, now, overlap=True)
+
+    def _deliver(self) -> None:
+        """Calibration 007: the frontend's next request reaches the service (`frontend`): routed now, as the frontend
+        routes after its tokenizer (the replicas' loads then count every request delivered before it)."""
+        due, rid, (tree, tr, ids, out, salt) = heapq.heappop(self.deliver)
+        rep = self.route(tree, tr, len(ids))
+        self.meta[rid]["rep"] = rep
+        self.runner.submit(rid, ids, out, arrive_s=due, safe=max(0, len(ids) - 64), salt=salt, replica=rep)
 
     def spawn(self, tree: _Tree, k: int, now: float, *, overlap: bool) -> None:
         """Root turn k's branches: those recorded as starting before the turn ended (`overlap`) when it is sent, each
@@ -197,7 +258,7 @@ class HarnessReplay:
                 break
             found = r
         if found is None:
-            found = min(self.runner.replicas, key=lambda r: (r.load, r.replica_id)).replica_id
+            found = min(self.runner.route_targets(), key=lambda r: (r.load, r.replica_id)).replica_id
         for k in keys:
             self.routes[k] = found
             self.routes.move_to_end(k)
@@ -292,7 +353,7 @@ class HarnessReplay:
         for tree, s, j, lead in seeds:
             if lead is not None:
                 primers.append((max_lead - lead, tree, s, j - 1))
-        primers.sort(key=lambda p: p[0])
+        primers.sort(key=self._primer_key)
         primers_left = len(primers)
         t_accel = None
         steps = 0
@@ -311,15 +372,19 @@ class HarnessReplay:
                     for tree, s, j, _ in seeds:
                         self.push(tree, s, j, t_accel)
                     continue
-            if self.phase == PROFILE and self.heap and not active:
+            if self.phase == PROFILE and self.heap and not active and not self.deliver:
                 skip = self.heap[0][0] - self.now() - SYSTEM_IDLE_CAP_S
                 if skip > 0:
                     self.shift(skip)
             t_arr = self.heap[0][0] if self.heap else float("inf")
-            if self.phase == ACCEL and not active and (self.budget_reached or not self.heap):
+            t_del = self.deliver[0][0] if self.deliver else float("inf")  # (calibration 007: the frontend's)
+            if t_del < float("inf") and t_del <= min(t_step, t_arr) + 1e-12:
+                self._deliver()
+                continue
+            if self.phase == ACCEL and not active and not self.deliver and (self.budget_reached or not self.heap):
                 self.start_window(self.now())
                 continue
-            if self.t0 is not None and min(t_step, t_arr) > self.t0 + self.window_s + self.grace_s:
+            if self.t0 is not None and min(t_step, t_arr, t_del) > self.t0 + self.window_s + self.grace_s:
                 break
             if t_step == float("inf") and t_arr == float("inf"):
                 break
@@ -334,11 +399,26 @@ class HarnessReplay:
                 if m["primer"]:
                     primers_left -= 1
                     if primers_left == 0:
-                        t_accel = self.now()
+                        t_accel = self.t_primed = self.now()
                     continue
                 self.complete(self.trees[m["tree"]], m["sid"], m["k"], now)
             steps += 1
         return self.result()
+
+    def _primer_key(self, p) -> tuple:
+        """The service's arrival order of the primers (`primer_order`): by send time; among primers sent at once (30 of
+        j74's / j75's 34 at t = 0: their leads reach the 10 s cap), "lane" (calibrations <= 005: lane order), "length"
+        (calibration 006: shortest prompt first, as the client's per-request encoding delays them: j74 / j75 sent their
+        30 within 0.25 s in nearly increasing length, the 433k-688k primers last) or a measured run's order (trace ids
+        in send order, `primer_order_of`). The order decides each new session's replica (least active) and DP group."""
+        t, tree, s, j = p
+        mode = self.primer_order
+        if mode in (None, "lane"):
+            return (t,)
+        if mode == "length":
+            return (t, tree.plan.streams[s].turns[j].isl)
+        rank = self._primer_rank.get(tree.plan.trace_id[:8], len(self._primer_rank))
+        return (t, rank, tree.plan.streams[s].turns[j].isl)
 
     def start_window(self, t0: float) -> None:
         """The warm-up has drained: every held, scheduled or blocked turn resumes at its recorded offset from its tree's
@@ -364,20 +444,47 @@ class HarnessReplay:
         self.at_w = {"breakdown_s": dict(self.runner.breakdown_s), "prefill_steps": self.runner.prefill_steps,
                      "verify_steps": self.runner.verify_steps + self.runner.decode_steps,
                      "by_groups": list(self.runner.packing_stats()["prefill_steps_by_groups"]),
-                     "by_row": dict(getattr(self.runner, "busy_by_row", {}))}
+                     "by_row": dict(getattr(self.runner, "busy_by_row", {})),
+                     "pool_s": (getattr(self.runner, "d_busy_s", 0.0), getattr(self.runner, "p_busy_s", 0.0))}
 
     # --------------------------------------------------------------------------------------------------- results
+    def _pool_window(self, res: dict[str, Any]) -> dict[str, Any]:
+        """P/D: each pool's stepped seconds from the window's start to the run's end (window + grace; a step is counted
+        at its launch, as the runner charges it: inflation, scales and what-if deltas included) and their share of
+        window + grace (the prefill pool's per prefill replica), with the prefill steps' mean busy DP groups."""
+        run, (d0, p0) = self.runner, getattr(self, "at_w", {}).get("pool_s", (0.0, 0.0))
+        span = self.window_s + self.grace_s
+        d_s, p_s = run.d_busy_s - d0, run.p_busy_s - p0
+        by = res.get("prefill_steps_by_groups") or []
+        n = sum(by)
+        return dict(span_s=span, d_busy_s=d_s, p_busy_s=p_s, d_busy_share=d_s / span,
+                    p_step_share=p_s / span / max(1, run.n_prefill),
+                    p_groups_per_step=sum((i + 1) * c for i, c in enumerate(by)) / n if n else 0.0)
+
     def result(self) -> dict[str, Any]:
-        res = window_result(self.runner, self.meta, self.t0, self.window_s, self.grace_s, getattr(self, "at_w", {}))
+        res = window_result(self.runner, self.meta, self.t0, self.window_s, self.grace_s, getattr(self, "at_w", {}),
+                            progress_s=self.progress_s, phase_duration=self.phase_duration)
+        res.update(deployment=self.deployment, salt=self.salt,
+                   keep_host=any(getattr(r.sched.cache, "keep_on_hit", False) for r in self.runner.replicas
+                                 if r.sched.cache is not None))
+        if hasattr(self.runner, "pd_stats"):
+            res["pd"] = self.runner.pd_stats()
+            res["pd"]["window"] = self._pool_window(res)
         reqs = []
+        in_flight = self.runner.in_flight()
         for r_id, m in self.meta.items():
             tree, rec = self.trees[m["tree"]], self.runner.request_record(r_id)
             tr = tree.plan.streams[m["sid"]].turns[m["k"]]
             reqs.append({"trace": tree.plan.trace_id, "lane": tree.lane, "kind": m["kind"], "src": list(tr.src),
                          "isl": m["len"], "osl": tr.osl, "sent": m["sent"] - self.t0, "cached": rec["cached_tokens"],
+                         "first": None if rec["first_token_s"] is None else rec["first_token_s"] - self.t0,
                          "done": None if rec["last_token_s"] is None else rec["last_token_s"] - self.t0,
-                         "phase": "primer" if m["primer"] else "warmup" if m["warm"] else "profiling"})
+                         "out": rec["output_tokens"], "fin": r_id not in in_flight, "rep": m.get("rep"),
+                         "phase": "primer" if m["primer"] else "warmup" if m["warm"] else "profiling",
+                         **({"stages": {k: v - self.t0 for k, v in rec["stages"].items()}} if rec.get("stages")
+                            else {})})
         res.update(window_requests=reqs)
+        res.update(primers_done_s=getattr(self, "t_primed", None))  # (the warm-up's primer phase: j74 1,527 s, j75 800 s)
         res.update(seed=self.seed, lanes=self.lanes, entries=len(self.plans), handoff_streams=self.handoff_streams,
                    warmup_requests=sum(1 for m in self.meta.values() if m["warm"]),
                    trees=len(self.trees), traces_drawn=self.next_trace)
@@ -385,9 +492,11 @@ class HarnessReplay:
 
 
 def window_result(runner: Glm5SimRunner, meta: dict[int, dict[str, Any]], t_w: float | None, window_s: float,
-                  grace_s: float, at_w: dict[str, Any]) -> dict[str, Any]:
+                  grace_s: float, at_w: dict[str, Any], progress_s: tuple = (),
+                  phase_duration: bool = False) -> dict[str, Any]:
     """The harness's accounting of the window (the keys of agentx_uc.run_agentx_uc_window, plus the stream mix,
-    in-flight concurrency, prefix-cache reuse and busy time per step row)."""
+    in-flight concurrency, prefix-cache reuse and busy time per step row). progress_s: the cumulative tok/s/chip of
+    the requests finished by each of these window times too (`progress`)."""
     in_flight = runner.in_flight()
     ins: list[int] = []
     outs: list[int] = []
@@ -399,6 +508,7 @@ def window_result(runner: Glm5SimRunner, meta: dict[int, dict[str, Any]], t_w: f
     spans: list[tuple[float, float]] = []
     t_last = (t_w or 0.0) + window_s
     cached_by = getattr(runner, "_cached_by_rid", {})
+    cancelled = 0
     for r_id, m in meta.items():
         if t_w is None or m["warm"] or m["sent"] < t_w:
             continue
@@ -406,6 +516,7 @@ def window_result(runner: Glm5SimRunner, meta: dict[int, dict[str, Any]], t_w: f
         end = rec["last_token_s"] if rec["last_token_s"] is not None and r_id not in in_flight else float("inf")
         spans.append((m["sent"], min(end, t_w + window_s + grace_s)))
         if end > t_w + window_s + grace_s:
+            cancelled += 1
             continue
         ins.append(m["len"])
         outs.append(rec["output_tokens"])
@@ -418,7 +529,11 @@ def window_result(runner: Glm5SimRunner, meta: dict[int, dict[str, Any]], t_w: f
             tpots.append(tpot)
         done.append((rec["last_token_s"] - t_w, m["len"] + rec["output_tokens"], tpot))
         t_last = max(t_last, rec["last_token_s"])
-    duration = (min(t_last, t_w + window_s + grace_s) - t_w) if t_w is not None else 0.0
+    # phase_duration (calibration 006): aiperf's total_token_throughput divides by the profiling phase, window + grace
+    # when the grace timed out (requests still in flight are cancelled: j74 / j75, 930 s), else the last response;
+    # before it, always the last response (+0.3..0.7% on the 900 s replays)
+    t_end = t_w + window_s + grace_s if t_w is not None else 0.0
+    duration = (((t_end if cancelled and phase_duration else min(t_last, t_end)) - t_w) if t_w is not None else 0.0)
     tokens = sum(ins) + sum(outs)
     checkpoints = []
     for i in range(int(window_s // CHECKPOINT_S)):
@@ -427,6 +542,10 @@ def window_result(runner: Glm5SimRunner, meta: dict[int, dict[str, Any]], t_w: f
         p90 = _percentile([d[2] for d in by_c if d[2] is not None], 90.0)
         checkpoints.append({"t_s": c, "requests": len(by_c), "tput_per_chip": sum(d[1] for d in by_c) / c / runner.chips,
                             "p90_intvty": 1000.0 / p90 if p90 else 0.0})
+    progress = []
+    for c in progress_s:
+        by_c = [d for d in done if d[0] <= c]
+        progress.append({"t_s": c, "requests": len(by_c), "tput_per_chip": sum(d[1] for d in by_c) / c / runner.chips})
     mean_if = peak_if = 0.0
     if t_w is not None and spans:
         ev = sorted([(a, 1) for a, b in spans] + [(b, -1) for a, b in spans])
@@ -450,6 +569,7 @@ def window_result(runner: Glm5SimRunner, meta: dict[int, dict[str, Any]], t_w: f
         "window_start_s": t_w,
         "duration_s": duration,
         "requests": len(ins),
+        "cancelled": cancelled,
         "input_tokens": sum(ins),
         "output_tokens": sum(outs),
         "tput_per_chip": tokens / duration / runner.chips if ins and duration > 0 else 0.0,
@@ -471,6 +591,7 @@ def window_result(runner: Glm5SimRunner, meta: dict[int, dict[str, Any]], t_w: f
         "median_intvty": 1000.0 / tpot50 if tpot50 else 0.0,
         "p90_intvty": 1000.0 / tpot90 if tpot90 else 0.0,
         "checkpoints": checkpoints,
+        "progress": progress,
         "prefill_steps": runner.prefill_steps - at_w.get("prefill_steps", 0),
         "verify_steps": runner.verify_steps + runner.decode_steps - at_w.get("verify_steps", 0),
         "prefill_steps_by_groups": [a - b for a, b in zip(by_groups, at_w.get("by_groups", [0] * len(by_groups)))],
@@ -508,6 +629,9 @@ def run_totals(runner: Glm5SimRunner) -> dict[str, Any]:
         "prefill_rows_shape": sum(s.prefill_rows_shape for s in st),
         "held_iters": sum(s.held_iters for s in st),
         "prefix_cache": cache,
+        "per_replica": {str(k): dict(prefill_steps=v[0], prefill_s=v[1], decode_steps=v[2], decode_s=v[3],
+                                     prefill_rows_real=v[4])
+                        for k, v in sorted(getattr(runner, "rep_busy", {}).items())},
         "decode_ms_by_ctx": {str(c): v[1] / v[0] for c, v in sorted(getattr(runner, "dec_ctx", {}).items()) if v[0]},
         "decode_ctx_hist": {str(c): v[0] for c, v in sorted(getattr(runner, "dec_ctx", {}).items())},
     }
@@ -517,19 +641,39 @@ def run_corpus_window(prof: S.Profile, cost_model: StepCostModel, *, corpus: Pat
                       entries: int | None = None, lanes: int | None = None, seed: int = AC.SEED,
                       window_s: float = WINDOW_S, grace_s: float = GRACE_S, mtp_k: int | None = None,
                       mtp_al: float | None = None, xmove: bool = False, rows: list[dict] | None = None,
-                      snap_align: int | None = None) -> dict[str, Any]:
-    """The agentx-harness run on the corpus' first `entries` traces (default: the 900 s task's, by concurrency)."""
+                      snap_align: int | None = None, salt: str = "tree", keep_host: bool = False,
+                      deployment: str = "colocated", pd: Any = None, progress_s: tuple = (),
+                      phase_duration: bool = False, primer_order: Any = None,
+                      frontend: tuple = (0.0, 0.0)) -> dict[str, Any]:
+    """The agentx-harness run on the corpus' first `entries` traces (default: the task's, by concurrency);
+    deployment / pd / salt / keep_host / progress_s: `HarnessReplay` (module docstring, "Options"); phase_duration:
+    `window_result`'s (calibration 006); frontend: the frontend's pre-submit time (ms, us per token; calibration
+    007)."""
     lanes = lanes or prof.concurrency or 32
     entries = entries or ENTRIES.get(lanes, 48)
     rows = rows if rows is not None else AC.load_corpus(corpus, entries)
     return HarnessReplay(prof, cost_model, rows[:entries], lanes=lanes, seed=seed, window_s=window_s, grace_s=grace_s,
-                         mtp_k=mtp_k, mtp_al=mtp_al, xmove=xmove, snap_align=snap_align).run()
+                         mtp_k=mtp_k, mtp_al=mtp_al, xmove=xmove, snap_align=snap_align, salt=salt,
+                         keep_host=keep_host, deployment=deployment, pd=pd, progress_s=progress_s,
+                         phase_duration=phase_duration, primer_order=primer_order, frontend=frontend).run()
+
+
+def primer_order_of(export: Path | str, n: int = 64) -> list[str]:
+    """A measured run's primer arrival order: the trace ids of its first `n` warm-up requests (profile_export.jsonl)
+    in send order (`HarnessReplay(primer_order=...)`)."""
+    recs = []
+    for line in Path(export).read_text().splitlines():
+        if line.strip():
+            md = json.loads(line)["metadata"]
+            if md.get("benchmark_phase") != "profiling":
+                recs.append((md["request_start_ns"], md["source_trace_id"]))
+    return [tid for _, tid in sorted(recs)[:n]]
 
 
 def run_export_window(prof: S.Profile, cost_model: StepCostModel, export: Path | str, *,
                       corpus: Path | str | None = None, window_s: float = WINDOW_S, grace_s: float = GRACE_S,
                       mtp_k: int | None = None, mtp_al: float | None = None,
-                      snap_align: int | None = None) -> dict[str, Any]:
+                      snap_align: int | None = None, phase_duration: bool = False) -> dict[str, Any]:
     """A run's measured request stream (profile_export.jsonl: every warm-up and window request with its measured
     prompt and output lengths and the corpus' hash ids), closed loop: a request is sent when the request of its tree
     that last finished before it was sent (measured) has finished in the sim, plus the measured gap; the window's
@@ -619,7 +763,7 @@ def run_export_window(prof: S.Profile, cost_model: StepCostModel, export: Path |
             warm_left -= warm[i]
             for j, gap in deps.get(i, ()):
                 heapq.heappush(heap, (rep.clock.now_s + gap, j))
-    res = window_result(runner, meta, t_w, window_s, grace_s, at_w)
+    res = window_result(runner, meta, t_w, window_s, grace_s, at_w, phase_duration=phase_duration)
     ttft_r, lat_r = [], []
     for rid, m in meta.items():
         rec = runner.request_record(rid)

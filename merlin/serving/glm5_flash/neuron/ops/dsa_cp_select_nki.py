@@ -299,67 +299,105 @@ def cp_local_select_cand_tkg(sc, base_r, start, cp, debug=0):
 
 
 def cp_local_select_qk_tkg(q, wts, pkc, base_r, start, cp, debug=0):
-    """Issue #21 (`dsa.CP_FUSE` 2, impl rev i21.1): `cp_local_select_cand_tkg` with the rank-local indexer scores
+    """Issue #21 (`dsa.CP_FUSE` 2, impl rev i21.2): `cp_local_select_cand_tkg` with the rank-local indexer scores
     computed in the kernel instead of read: q [B, 32, 128] bf16 (the rows' indexer queries, rounded to bf16 as
-    `dsa.arena_scores` rounds them), wts [B, 32] fp32, pkc [1, Pl, 128] bf16 the request's local pooled keys
-    (`dsa.arena_pk_ctx`: every row of the call is one request, the solo verify block) -> (sel, cand[, sc [B, Pl] fp32,
-    pick]). Scores: per 128-pool column t the [128 pools, 128 d] key tile (pool p NT + t on partition p) is transposed
-    on TensorE (bit-exact) and multiplied by q^T (bf16 operands: exact products, fp32 PSUM sums over d), then
-    relu(x 128^-0.5) on ScalarE, x wts and the sum over the 32 heads on VectorE (fp32): `arena_scores` up to the
-    order of the fp32 sums (not bitwise the compiled torch scores); the selection is exact on these scores."""
+    `dsa.arena_scores` rounds them), wts [B, 32] fp32, pkc [R, Pl, 128] bf16 the local pooled keys of the call's R
+    requests (`dsa.arena_pk_ctx`: request j's keys serve rows j n .. j n + n - 1, n = B / R consecutive rows per
+    request: the verify blocks) -> (sel, cand[, sc [B, Pl] fp32, pick]). Scores: per 128-pool column t the
+    [128 pools, 128 d] key tile (pool p NT + t on partition p) is transposed on TensorE (bit-exact) and multiplied by
+    q^T (bf16 operands: exact products, fp32 PSUM sums over d), then relu(x 128^-0.5) on ScalarE, x wts and the sum
+    over the 32 heads on VectorE (fp32): `arena_scores` up to the order of the fp32 sums (not bitwise the compiled
+    torch scores); the selection is exact on these scores. i21.2 (glm-agentx-uc-c32 plan 9): R >= 1 requests per call
+    (a program scores each request its rows belong to, <= 4 rows of one request per program, `_scores`); a row's
+    arithmetic is i21.1's (the one-request calls' outputs are unchanged)."""
     return _local(None, base_r, start, cp, debug, 1, (q, wts, pkc))
 
 
 IDX_H = 32  # indexer heads
 IDX_D = 128  # indexer head dim
-SC_T = 8  # score columns t per PSUM bank (8 x Bp 32 <= 512 fp32 at Bp <= 2; fewer at larger Bp)
+SC_T = 8  # score columns t per PSUM bank (8 x 64 <= 512 fp32 at 2 rows of a request; fewer at more rows)
+PK_BLOCK = 32  # key columns per streamed block: [128, 32, 128] bf16, 8 KiB per partition (`_scores`)
+
+
+def _segments(B, R, Bp, b0):
+    """The program's rows [b0, b0 + Bp) as runs of one request each: [(request j, first row, end row)], n = B / R
+    consecutive rows per request (static)."""
+    n = B // R
+    out, b = [], b0
+    while b < b0 + Bp:
+        e = min(b0 + Bp, (b // n + 1) * n)
+        out.append((b // n, b, e))
+        b = e
+    return out
 
 
 def _scores(q, wts, pkc, B, Bp, b0, NT, ones_b):
-    """Issue #21: the program's rows' local scores S [128, Bp, NT] fp32 (pool p NT + t on partition p, column t)."""
+    """Issue #21: the program's rows' local scores S [128, Bp, NT] fp32 (pool p NT + t on partition p, column t).
+
+    glm-agentx-uc-c32 plan 9 (i21.2): each request with rows in the program (a run of <= 4 rows, `_segments`; the B 16
+    verify block of 4 requests x 4 rows: 2 per program) is scored against its own keys pkc[j], streamed in PK_BLOCK
+    column blocks through two buffers (the next block's DMA overlaps this block's transposes) instead of one resident
+    [128, NT, 128] tile (64 KiB per partition at NT 256), so 8 rows' select tiles fit SBUF beside them. The per-element
+    instructions are i21.1's (one transpose per key tile, the bf16 matmul, relu x 128^-0.5 on ScalarE, x wts and the
+    32-head sum on VectorE), and a one-request program's column groups are i21.1's too."""
     f32, bf16 = nl.float32, nl.bfloat16
     vec, act = nisa.engine.vector, nisa.engine.scalar
-    BH = Bp * IDX_H
-    kernel_assert(BH <= PMAX, f"cp_local_select_qk_tkg needs (B / programs) * 32 <= 128, got {BH}")
-    pk_sb = nl.ndarray((PMAX, NT, IDX_D), dtype=bf16, buffer=nl.sbuf)  # [p, t, d] = pkc[0, p NT + t, d]
-    h2 = PMAX // 2
-    for half in range(2):  # two partition halves on the two HWDGE queues
-        nisa.dma_copy(dst=pk_sb[half * h2:(half + 1) * h2, :, :],
-                      src=pkc.ap(pattern=[[NT * IDX_D, h2], [1, NT * IDX_D]], offset=half * h2 * NT * IDX_D),
-                      dge_mode=nisa.dge_mode.hwdge, engine=(nisa.engine.sync, nisa.engine.scalar)[half])
-    q_sb = nl.ndarray((BH, IDX_D), dtype=bf16, buffer=nl.sbuf)  # [(b, h), d]
-    nisa.dma_copy(dst=q_sb, src=q.ap(pattern=[[IDX_D, BH], [1, IDX_D]], offset=b0 * IDX_H * IDX_D))
-    ps_q = nl.ndarray((IDX_D, BH), dtype=bf16, buffer=nl.psum)
-    nisa.nc_transpose(dst=ps_q, data=q_sb, engine=nisa.engine.tensor)
-    qT = nl.ndarray((IDX_D, BH), dtype=bf16, buffer=nl.sbuf)
-    nisa.tensor_copy(dst=qT, src=ps_q, engine=vec)
-    w_row = nl.ndarray((1, BH), dtype=f32, buffer=nl.sbuf)
-    nisa.dma_copy(dst=w_row, src=wts.ap(pattern=[[BH, 1], [1, BH]], offset=b0 * IDX_H))
-    wb = _bcast(w_row, BH, ones_b)  # [128, (b, h)] on every partition
+    R = pkc.shape[0]
+    Pl = NT * PMAX
+    segs = _segments(B, R, Bp, b0)
+    kernel_assert(all((e - s) * IDX_H <= PMAX for _, s, e in segs),
+                  f"cp_local_select_qk_tkg needs <= 4 rows of one request per program, got runs "
+                  f"{[(s, e) for _, s, e in segs]} (B={B}, R={R})")
+    w_row = nl.ndarray((1, Bp * IDX_H), dtype=f32, buffer=nl.sbuf)
+    nisa.dma_copy(dst=w_row, src=wts.ap(pattern=[[Bp * IDX_H, 1], [1, Bp * IDX_H]], offset=b0 * IDX_H))
+    wb = _bcast(w_row, Bp * IDX_H, ones_b)  # [128, (b, h)] on every partition
 
     S = nl.ndarray((PMAX, Bp, NT), dtype=f32, buffer=nl.sbuf)
-    TB = max(1, min(SC_T, 512 // BH))  # columns per PSUM bank
+    KB = min(PK_BLOCK, NT)
+    pk_buf = [nl.ndarray((PMAX, KB, IDX_D), dtype=bf16, buffer=nl.sbuf) for _ in range(2)]
+    h2 = PMAX // 2
     TR = 8  # bf16 [128, 128] transposes per PSUM bank
-    n_ev = 0
-    for t0 in range(0, NT, TB):
-        tn = min(TB, NT - t0)
-        ps_s = nl.ndarray((PMAX, TB, BH), dtype=f32, buffer=nl.psum)
-        for c0 in range(t0, t0 + tn, TR):
-            cn = min(TR, t0 + tn - c0)
-            pt = nl.ndarray((IDX_D, TR, PMAX), dtype=bf16, buffer=nl.psum)
-            for k in range(cn):
-                nisa.nc_transpose(dst=pt[:, k, :], data=pk_sb[:, c0 + k, :], engine=nisa.engine.tensor)
-            kT = nl.ndarray((IDX_D, TR, PMAX), dtype=bf16, buffer=nl.sbuf)
-            nisa.tensor_copy(dst=kT[:, 0:cn, :], src=pt[:, 0:cn, :], engine=act if n_ev % 2 else vec)
-            n_ev += 1
-            for k in range(cn):
-                nisa.nc_matmul(dst=ps_s[:, c0 + k - t0, :], stationary=kT[:, k, :], moving=qT)  # [pools, (b, h)]
-        r = nl.ndarray((PMAX, TB, BH), dtype=f32, buffer=nl.sbuf)  # relu(s 128^-0.5)
-        nisa.activation(dst=r[:, 0:tn, :], op=nl.relu, data=ps_s[:, 0:tn, :], scale=IDX_D ** -0.5)
-        nisa.tensor_tensor(dst=r[:, 0:tn, :], data1=r[:, 0:tn, :], data2=wb.expand_dim(1).broadcast(1, tn),
-                           op=nl.multiply, engine=vec)
-        nisa.tensor_reduce(dst=S[:, :, t0:t0 + tn].permute((0, 2, 1)),
-                           data=r[:, 0:tn, :].reshape((PMAX, tn, Bp, IDX_H)), op=nl.add, axis=3)
+    n_ev = n_blk = 0
+    for j, s0, s1 in segs:
+        nb, r0 = s1 - s0, s0 - b0  # the run's rows, its first row in the program
+        BH = nb * IDX_H
+        q_sb = nl.ndarray((BH, IDX_D), dtype=bf16, buffer=nl.sbuf)  # [(b, h), d]
+        nisa.dma_copy(dst=q_sb, src=q.ap(pattern=[[IDX_D, BH], [1, IDX_D]], offset=s0 * IDX_H * IDX_D))
+        ps_q = nl.ndarray((IDX_D, BH), dtype=bf16, buffer=nl.psum)
+        nisa.nc_transpose(dst=ps_q, data=q_sb, engine=nisa.engine.tensor)
+        qT = nl.ndarray((IDX_D, BH), dtype=bf16, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=qT, src=ps_q, engine=vec)
+        wj = wb[:, r0 * IDX_H:(r0 + nb) * IDX_H]
+        TB = max(1, min(SC_T, 512 // BH))  # columns per PSUM bank
+        for k0 in range(0, NT, KB):
+            kn = min(KB, NT - k0)
+            pk_sb = pk_buf[n_blk % 2]  # [p, t - k0, d] = pkc[j, p NT + t, d]
+            n_blk += 1
+            for half in range(2):  # two partition halves on the two HWDGE queues
+                nisa.dma_copy(dst=pk_sb[half * h2:(half + 1) * h2, 0:kn, :],
+                              src=pkc.ap(pattern=[[NT * IDX_D, h2], [1, kn * IDX_D]],
+                                         offset=(j * Pl + half * h2 * NT + k0) * IDX_D),
+                              dge_mode=nisa.dge_mode.hwdge, engine=(nisa.engine.sync, nisa.engine.scalar)[half])
+            for t0 in range(k0, k0 + kn, TB):
+                tn = min(TB, k0 + kn - t0)
+                ps_s = nl.ndarray((PMAX, TB, BH), dtype=f32, buffer=nl.psum)
+                for c0 in range(t0, t0 + tn, TR):
+                    cn = min(TR, t0 + tn - c0)
+                    pt = nl.ndarray((IDX_D, TR, PMAX), dtype=bf16, buffer=nl.psum)
+                    for k in range(cn):
+                        nisa.nc_transpose(dst=pt[:, k, :], data=pk_sb[:, c0 - k0 + k, :], engine=nisa.engine.tensor)
+                    kT = nl.ndarray((IDX_D, TR, PMAX), dtype=bf16, buffer=nl.sbuf)
+                    nisa.tensor_copy(dst=kT[:, 0:cn, :], src=pt[:, 0:cn, :], engine=act if n_ev % 2 else vec)
+                    n_ev += 1
+                    for k in range(cn):
+                        nisa.nc_matmul(dst=ps_s[:, c0 + k - t0, :], stationary=kT[:, k, :],
+                                       moving=qT)  # [pools, (b, h)]
+                r = nl.ndarray((PMAX, TB, BH), dtype=f32, buffer=nl.sbuf)  # relu(s 128^-0.5)
+                nisa.activation(dst=r[:, 0:tn, :], op=nl.relu, data=ps_s[:, 0:tn, :], scale=IDX_D ** -0.5)
+                nisa.tensor_tensor(dst=r[:, 0:tn, :], data1=r[:, 0:tn, :], data2=wj.expand_dim(1).broadcast(1, tn),
+                                   op=nl.multiply, engine=vec)
+                nisa.tensor_reduce(dst=S[:, r0:r0 + nb, t0:t0 + tn].permute((0, 2, 1)),
+                                   data=r[:, 0:tn, :].reshape((PMAX, tn, nb, IDX_H)), op=nl.add, axis=3)
     return S
 
 
@@ -370,11 +408,11 @@ def _local(sc, base_r, start, cp, debug, cand, qk):
         B, Pl = sc.shape
     else:
         B = qk[0].shape[0]
-        Pl = qk[2].shape[1]
+        R, Pl = qk[2].shape[0], qk[2].shape[1]
         kernel_assert(tuple(qk[0].shape) == (B, IDX_H, IDX_D) and tuple(qk[1].shape) == (B, IDX_H)
-                      and tuple(qk[2].shape) == (1, Pl, IDX_D),
-                      f"q [B, 32, 128], wts [B, 32], pkc [1, Pl, 128]: {tuple(qk[0].shape)}, {tuple(qk[1].shape)}, "
-                      f"{tuple(qk[2].shape)}")
+                      and tuple(qk[2].shape) == (R, Pl, IDX_D) and 0 < R and B % R == 0,
+                      f"q [B, 32, 128], wts [B, 32], pkc [R, Pl, 128] with R | B: {tuple(qk[0].shape)}, "
+                      f"{tuple(qk[1].shape)}, {tuple(qk[2].shape)}")
     nprog, pid, Bp = _programs(B)
     kernel_assert(tuple(base_r.shape) == (B,) and tuple(start.shape) == (B,),
                   f"base_r / start must be [B], got {tuple(base_r.shape)}, {tuple(start.shape)}")

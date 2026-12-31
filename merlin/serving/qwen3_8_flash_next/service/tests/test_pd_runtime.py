@@ -30,7 +30,7 @@ from merlin.serving.qwen3_8_flash_next.service.pd_decode_sched import (DSeq, PDD
 from merlin.serving.qwen3_8_flash_next.service.pd_prefill_sched import TRACE_FIELDS, TRACE_STATS, PDPrefillScheduler
 from merlin.serving.qwen3_8_flash_next.service.pd_rank import (ArenaIO, AsyncExport, AsyncImport, parse_pd_records,
                                                                 pd_record_parser, selftest_export, selftest_import)
-from merlin.serving.qwen3_8_flash_next.service.pd_runtime import PDRouter, early_finish_enabled
+from merlin.serving.qwen3_8_flash_next.service.pd_runtime import PDRouter
 from merlin.serving.qwen3_8_flash_next.service.profiles import CORES_PER_CHIP, PROFILES, AgentXPD16Profile, PoolSpec
 from merlin.serving.qwen3_8_flash_next.service.frontend import block_hashes
 from merlin.serving.qwen3_8_flash_next.service.protocol import append_ph, join_records, strip_ph
@@ -929,11 +929,9 @@ def test_pd_pins_held_through_the_prefill_wait_starve_decode(harness, announce, 
     assert dec.tries[0].pinned == [0]
 
 
-def test_pd_early_finish_off_keeps_one_token_requests_on_the_decode_path(harness, monkeypatch):
-    monkeypatch.setenv("FLASHNEXT_PD_EARLY_FINISH", "0")
-    assert not early_finish_enabled() and early_finish_enabled({})
+def test_pd_early_finish_off_keeps_one_token_requests_on_the_decode_path(harness):
     h = harness()
-    assert not h.router.early_finish
+    h.router.early_finish = False
     p1 = prompt_of(960, 700)
     r1 = h.submit(p1, 1)
     h.run([r1])
@@ -2331,24 +2329,16 @@ def test_pd_ple_prefetch_predicts_the_next_window_step(harness):
     h.drain()
 
 
-def test_pd_export_copy_into_is_on_by_default(monkeypatch):
-    """j267 priced it (0.18 vs 0.23 ms per MiB): export2 reads KV items straight into the arena extent unless
-    FLASHNEXT_PD_EXPORT_COPY_INTO=0 (the A/B switch); the pool's stats say which. Outputs exact either way."""
-    from merlin.serving.qwen3_8_flash_next.service.pd_rank import EXPORT_COPY_INTO_ENV
-
-    for env, want in ((None, True), ("0", False)):
-        if env is None:
-            monkeypatch.delenv(EXPORT_COPY_INTO_ENV, raising=False)
-        else:
-            monkeypatch.setenv(EXPORT_COPY_INTO_ENV, env)
-        h = Harness(async_handoff=True)
-        p = prompt_of(77, 1500)
-        rid = h.submit(p, 4)
-        h.run([rid])
-        assert h.fe.tokens[rid] == pd_expected(p, 4)
-        for sched, _, _ in h.pools[0].ranks + h.pools[1].ranks:
-            assert sched.exporter_async.copy_into is want and sched.stats()["async_export"]["copy_into"] is want
-        h.drain()
+def test_pd_export_copy_into_is_on_by_default():
+    """Export2 reads KV items straight into the arena extent (zero-mmap copy_into)."""
+    h = Harness(async_handoff=True)
+    p = prompt_of(77, 1500)
+    rid = h.submit(p, 4)
+    h.run([rid])
+    assert h.fe.tokens[rid] == pd_expected(p, 4)
+    for sched, _, _ in h.pools[0].ranks + h.pools[1].ranks:
+        assert sched.exporter_async.copy_into is True and sched.stats()["async_export"]["copy_into"] is True
+    h.drain()
 
 
 # ---------------------------------------------------------------------------------------------- Job G' observability

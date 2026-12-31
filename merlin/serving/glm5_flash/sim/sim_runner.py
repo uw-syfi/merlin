@@ -260,6 +260,75 @@ class _StickyWaitRecorder:
         return d
 
 
+# The prefix cache's host-tier hit rule, pinned to the replayed run (glm-agentx-uc-c32 plan 13, after calibration 007).
+# `PrefixCache._place_host` is the only code the two rules differ in (plan 8's 34544d51 also gave `_evict` / `_spill` a
+# `keep` argument whose default, None, is the code before it):
+#   consume  before plan 8 (prefix_cache.py at 7205ebac and every earlier tree; the result head 629d74a9 = j74, main
+#            51d52440 = j96): the hit forgets its host entry first, then drops the idle entries its extent needs, whose
+#            spills may take the entry's bytes; the entry is gone (`_place_host`: `self._host_forget(h)`)
+#   keep     plan 8 (34544d51, merged by integration B: B 0c843099 = j75, D1 4e5f1a40 = j95, E1 ff99c16f): the entry is
+#            kept and refreshed to most recent, and the dropped entries' spills never drop it (a spill that fits only
+#            without it is skipped: `h.used = self.tick`, `self._evict(o, keep=h)`)
+# Integration B made "keep" PrefixCache's own rule, so a replay that ran the live method replayed every run before plan
+# 8 with plan 8: on D1's tree, calibration 006's head replay of j74 read TTFT p50 10.06 s instead of 4.64 s, and
+# calibration 007's main replay of j96 +4.4%. The sim binds the replayed run's rule on every host-tier cache it builds
+# (`Glm5SimRunner(keep_host=...)`: False = consume, True = keep), whatever the live tree's `_place_host` does.
+HOST_HIT_RULES = ("consume", "keep")
+
+
+def pin_host_hit(cache, keep: bool) -> None:
+    """Bind the host-tier hit rule `keep` (True: plan 8's "keep"; False: "consume", before plan 8) on this cache
+    instance (module note above): `_place_host` as the rule's own commit wrote it, over the cache's primitives."""
+    import inspect
+
+    from merlin.serving.glm5_flash.service import prefix_cache as PC
+
+    keep = bool(keep)
+    if keep and "keep" not in inspect.signature(cache._evict).parameters:
+        raise TypeError("host-hit rule 'keep' needs PrefixCache._evict(keep=...) (plan 8, 34544d51)")
+
+    def _place_host(rid, prompt, salt, need, h, ok):
+        g = h.group
+        if not ok(g):
+            return None
+        base, drop = cache._fit_evicting(g, need)
+        if base is None:
+            return None
+        if keep:  # 34544d51: kept, most recent; the drops' spills never drop it
+            h.used = cache.tick
+            for o in drop:
+                cache._evict(o, keep=h)
+        else:  # 7205ebac: consumed (first: the drops below spill and must not drop h); freed after fill_snap
+            cache._host_forget(h)
+            for o in drop:
+                cache._evict(o)
+        base = cache._fit(g, need)
+        cache._take(g, base, base + need)
+        e = cache._new_entry(g, base, need, prompt, salt, rid)
+        r, n = h.valid, h.npages
+        dst = [base // PC.PAGE + i for i in range(n)]
+        cpg = cache.host_pages
+        ops = [("fill", h.hid, c, tuple(dst[i:i + cpg])) for c, i in enumerate(range(0, n, cpg))]
+        ops.append(("fill_snap", h.hid, None))
+        cache.stats["hits"] += 1
+        cache.stats["host_hits"] += 1
+        cache.stats["host_tokens"] += r
+        cache.stats["prompt_tokens"] += len(prompt)
+        cache.stats["cached_tokens"] += r
+        return PC.Decision("host", g, e, r, ops, None)
+
+    cache._place_host = _place_host
+    cache.keep_on_hit = keep
+    cache.host_hit = HOST_HIT_RULES[keep]
+
+
+def keep_on_host_hit(cache) -> None:
+    """glm-agentx-uc-c32 plan 8 (keep-on-hit): `pin_host_hit(cache, True)`. (Before calibration 008's worker this was a
+    wrapper that re-indexed the consumed entry after the live `_place_host`; it became a no-op once integration B
+    merged plan 8 into PrefixCache, and the pinned rule is plan 8's own code.)"""
+    pin_host_hit(cache, True)
+
+
 class Glm5SimRunner:
     """Multi-replica virtual-clock driver around GLM-5.3-Flash's real `ReplicaScheduler`."""
 
@@ -277,11 +346,14 @@ class Glm5SimRunner:
         wave_cap_s: float = S.WAVE_CAP_S,
         xmove: bool = False,
         snap_align: int | None = None,
+        keep_host: bool = False,
     ) -> None:
         """xmove (issue 19 option B, sim-only): the prefix cache migrates a sticky hit to another DP group with a free
         slot and room instead of waiting (`PrefixCache(xmove=True)`). snap_align: the prefix cache's snapshot alignment
         instead of the service's (`settings.prefix_config`: SNAP_ALIGN_DEFAULT 2048), for a run whose code set another
-        (glm5-trn2 plan 12, j42: 64)."""
+        (glm5-trn2 plan 12, j42: 64). keep_host: the replayed run's host-tier hit rule, bound on every host-tier cache
+        (`pin_host_hit`): True = plan 8's keep-on-hit (integration B onwards: j75, j95), False = consume (before plan 8:
+        j74, j96, every earlier run), whatever the live tree's PrefixCache does."""
         self.prof = prof
         # (a latency-layout profile's own MTP, Profile.mtp_k with decode_layout "l64", is not modelled: its decode is
         # priced as the "dp" plain step, like its plain decode)
@@ -341,6 +413,8 @@ class Glm5SimRunner:
                 defer_steps=defer_steps,
             )
             self.replicas.append(_ReplicaState(replica_id=r, sched=sched))
+            if sched.cache is not None:  # the replayed run's host-hit rule, not the live tree's
+                pin_host_hit(sched.cache, keep_host)
         # Issue 19: sticky-wait accounting (prefix-cache profiles only)
         self._sticky = [_StickyWaitRecorder(r) for r in self.replicas if r.sched.cache is not None]
         self.dec_ctx: dict[int, list[float]] = {}  # verify / decode context bucket -> [steps, priced ms] (run_totals)
@@ -374,6 +448,8 @@ class Glm5SimRunner:
         self.host_kv_spills = 0
         self.breakdown_s: dict[str, float] = {}
         self.busy_by_row: dict[str, float] = {}  # busy seconds per step-table row ("prefill TxC", "verify xC")
+        # calibration 006: per replica [prefill steps, prefill s, decode steps, decode s, prefill rows] (final_state replicas[])
+        self.rep_busy: dict[int, list] = {}
         self.last_cost: StepCost | None = None
         self.last_summary: StepSummary | None = None
 
@@ -404,6 +480,10 @@ class Glm5SimRunner:
                 extra={"shape_b": 16, "shape_c": self.ecfg.cmax, "pipelined": False},
             )
         return self.cost_model.price_step(s).total_ms
+
+    def route_targets(self) -> list:
+        """The replicas a frontend routes new requests to (all of them; a P/D runner: its prefill pool)."""
+        return self.replicas
 
     def choose_replica(self, *, session_id: int | None = None) -> _ReplicaState:
         """Frontend replica routing: session-sticky for cached AgentX turns, else least-loaded."""
@@ -506,6 +586,11 @@ class Glm5SimRunner:
         cost = self.cost_model.price_step(summary)
         r.clock.advance_ms(cost.total_ms)
         r.last_step_kind = plan.kind
+        rb = self.rep_busy.setdefault(r.replica_id, [0, 0.0, 0, 0.0, 0])
+        i = 0 if summary.step_kind == "prefill" else 2
+        rb[i] += 1
+        rb[i + 1] += cost.total_ms / 1e3
+        rb[4] += summary.prefill_tokens
 
         self.last_summary = summary
         self.last_cost = cost

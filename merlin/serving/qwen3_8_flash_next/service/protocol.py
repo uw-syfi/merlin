@@ -9,7 +9,7 @@ tokenized off the event loop, the token budget (`chat_budget`; overflow -> 400 "
 from __future__ import annotations
 
 import json
-import os
+from .env import env_bool, env_choice, env_str
 import time
 from dataclasses import dataclass
 
@@ -84,11 +84,7 @@ def announce_mode(env=None, default: str | None = None) -> str:
     """FLASHNEXT_PD_ANNOUNCE when the environment sets it, even to "" (supervisor.rank_env leaves a set variable to the
     ranks, so the router and the decode leader agree), else `default` (the router: its deployment profile's
     announce); empty or neither is "arrival"."""
-    v = (os.environ if env is None else env).get(ANNOUNCE_ENV)
-    mode = (default if v is None else v) or "arrival"
-    if mode not in ANNOUNCE_MODES:
-        raise ValueError(f"{ANNOUNCE_ENV}={mode!r}: expected one of {ANNOUNCE_MODES}")
-    return mode
+    return env_choice(ANNOUNCE_ENV, ANNOUNCE_MODES, default or "arrival", env, empty_wins_default="arrival")
 
 
 # plan 116: the seconds between a P/D pool leader's statistics emits (pd_rank.serve_pd; replica.STATS_PERIOD_S, 0.5 s,
@@ -103,7 +99,7 @@ STATS_PERIOD_MAX_S = 10.0  # well inside both watchdogs' windows
 def stats_period_s(role: str, default: float, env=None) -> float:
     """FLASHNEXT_PD_STATS_PERIOD_S: "" (`default` for both pools), one value (both) or "P,D" (the prefill / decode
     pools'; an empty side keeps `default`), in seconds, each in (0, STATS_PERIOD_MAX_S]."""
-    v = (os.environ if env is None else env).get(STATS_PERIOD_ENV, "").strip()
+    v = env_str(STATS_PERIOD_ENV, "", env)
     p, sep, d = v.partition(",")
     s = (p if role == "prefill" or not sep else d).strip()
     if not s:
@@ -121,13 +117,13 @@ def kv_diag_enabled(env=None) -> bool:
     """Opt-in P/D KV diagnostics (plan 95): the decode pool's per chip KV composition and its retention evictions by
     victim class in its statistics, the router's per-import c_d / c1 and hand-off times in the request records
     (`place.kv`), the job driver's S-P4 token ids. Off unless FLASHNEXT_PD_KV_DIAG=1; no decision reads them."""
-    return (os.environ if env is None else env).get(KV_DIAG_ENV, "") == "1"
+    return env_bool(KV_DIAG_ENV, False, env)
 
 
 def pd_debug_enabled(env=None) -> bool:
     """The P/D smoke's debug knobs (plan 57's job driver, service/pd16_job.py): off unless FLASHNEXT_PD_DEBUG=1, which
     no served profile, check or measure sets."""
-    return (os.environ if env is None else env).get(PD_DEBUG_ENV, "") == "1"
+    return env_bool(PD_DEBUG_ENV, False, env)
 
 
 # plan 105 (the deployment's record_hashes, AgentXPD16Profile): the frontend appends the prompt's block hashes

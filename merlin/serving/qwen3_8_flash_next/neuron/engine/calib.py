@@ -23,8 +23,6 @@ import statistics
 import time
 from pathlib import Path
 
-import torch
-
 PREFILL = [(128, 0), (512, 0), (2048, 0), (512, 7680)]  # (T, start)
 DECODE = [(b, c) for b in (1, 8, 32, 64) for c in (4096, 32768)]  # (B, context)
 COLL = ("all_reduce", "all_gather")

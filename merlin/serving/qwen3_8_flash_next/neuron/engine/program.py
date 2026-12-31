@@ -1448,7 +1448,8 @@ class _Builder:
                     if imp["moe_routed"] in decode_pd.FUSED_IMPLS:  # PD_DECODE_8C (engine/decode_pd.py)
                         return decode_pd.fused_moe_block(rows, env[f"w.{L}.moe"], env[ml], self.moe_groups,
                                                          imp["moe_shared"], routed=decode_pd.routed_of(
-                                                             imp["moe_routed"]), tag=tag, fidx=env.get("moe_fidx"))
+                                                             imp["moe_routed"]), tag=tag,
+                                                         fidx=(env.get("moe_fidx") if self.v2g_fidx else None))
                     return moe_ops.moe_block(rows, env[f"w.{L}.moe"], imp["moe_router"], imp["moe_routed"],
                                              imp["moe_shared"], live=env[ml])
 

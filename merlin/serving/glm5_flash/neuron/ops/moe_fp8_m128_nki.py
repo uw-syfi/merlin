@@ -8,21 +8,28 @@ decode kernel at every M <= 128 (`Profile.expert_scales` "channel": C128).
 
 What changes at M > 64 (all static in M; M <= 64 traces exactly the served kernel's instruction stream):
   down     the PSUM tile of one (ib, window) [128, 8, M] fp32 is 8 M fp32 per partition: above one 2 KiB bank at
-           M 128. It is split into TS = 8 M / 512 slots of [128, 8 / TS, M] (t halves at M 128), each with its own
-           fused scale-accumulate into its t-slice of acc_y: the same fp32 products and adds per element, in the
-           same ib / window / item order, so every output element is bitwise the served kernel's (and a row's
+           M > 64. It is split into TS = ceil(8 M / 512) slots of [128, 8 / TS, M] (t halves at 64 < M <= 128), each
+           with its own fused scale-accumulate into its t-slice of acc_y: the same fp32 products and adds per element,
+           in the same ib / window / item order, so every output element is bitwise the served kernel's (and a row's
            result does not depend on the other rows of the call: M 128 equals two M 64 calls bitwise).
-  scatter  h_full^T [128, IBh * M] fp32 PSUM is split into SS = IBh M / 512 bank tiles.
-  PSUM     the block-partial ring keeps N_PSUM - (SS - 1) banks (3 at M 128): + gather, prologue gather, transposes
+  scatter  h_full^T [128, IBh * M] fp32 PSUM is split into SS = ceil(IBh M / 512) bank tiles.
+  PSUM     the block-partial ring keeps N_PSUM - (SS - 1) banks (3 at M > 64): + gather, prologue gather, transposes
            and SS scatter banks = 8.
   windows  plan 34's ScalarE + GpSimd down windows: DN_ACT_POOL_WINDOWS at M 64 (as served), DN_ACT_POOL_WINDOWS_M128
-           at M 128 (perf-sim picks), none otherwise.
+           at 64 < M <= 128 (perf-sim picks at M 128), none below M 64.
 The per-item cost grows with M (the down projection and its scale-accumulates move all M columns); stage 1 prices it.
+glm-agentx-uc-c32 plan 34 (`psum_splits`, `act_windows`): plan 12 split with floor division, which gave TS = SS = 1 at
+M 96 (a [128, 8, 96] fp32 slot of 3 KiB, refused by the split assert), so the decode-only replica's 24-row verify (M 96)
+ran padded to 128 rows (`moe.kernel_rows`) and paid the 32 padding columns in every item. Ceil division gives M 96 M
+128's structure (TS = SS = 2: [128, 4, 96] slots, 4 ib blocks of 96 columns per scatter bank, the 3-bank ring) and its
+down windows, so every element of a native M 96 call takes the same instructions, engines and order as in the padded
+128-row call (bitwise per row). TS, SS and the windows are unchanged at M <= 64 and M 128.
 """
 
 import nki.isa as nisa
 import nki.language as nl
 from nkilib.core.utils.kernel_assert import kernel_assert
+from nkilib.core.utils.kernel_helpers import div_ceil
 
 PMAX = 128  # partitions; also the FP8 scale block edge
 GU_R = 2  # plan 19: kb rows per [128 x 4 KiB] gate|up tile (`moe.GU_TILE_ROWS`)
@@ -40,6 +47,21 @@ DN_ACT_POOL_WINDOWS = (-1,)
 DN_ACT_POOL_WINDOWS_M128 = (-1,)  # plan 12: the ScalarE + GpSimd down windows at M 128
 M_SERVED = 64  # the served kernel's M_MAX: plan 34's windows apply at exactly this M
 DN_TMP_RING = 4  # [128, 8, M] fp32 tmp tiles the ScalarE scale writes and the GpSimd add reads, in rotation
+
+
+def psum_splits(M: int, IBh: int = IL) -> tuple[int, int]:
+    """(TS, SS) for M gathered rows: the down PSUM slots per (ib, window) and the scatter PSUM banks, the fewest whose
+    [128, IL / TS, M] / [128, IBh / SS * M] fp32 tiles fit one 2 KiB bank (plan 12; glm-agentx-uc-c32 plan 34: ceil
+    division, so 64 < M < 128 tiles natively). (1, 1) at M <= 64, (2, 2) at 64 < M <= 128 (IBh 8)."""
+    return div_ceil(IL * M, PSUM_FMAX), div_ceil(IBh * M, PSUM_FMAX)
+
+
+def act_windows(M: int) -> tuple:
+    """The down windows whose scale-accumulate runs on ScalarE + GpSimd for M gathered rows (i15 plan 34's route,
+    bitwise the VectorE one): DN_ACT_POOL_WINDOWS at M 64, DN_ACT_POOL_WINDOWS_M128 at 64 < M <= 128 (glm-agentx-uc-c32
+    plan 34: M 96 takes M 128's, so a native M 96 call routes every element as the padded 128-row call does), none
+    below M 64."""
+    return DN_ACT_POOL_WINDOWS if M == M_SERVED else DN_ACT_POOL_WINDOWS_M128 if M_SERVED < M <= M_MAX else ()
 
 
 def moe_fp8_rows_tkg_m128(x, w_gu, w_gu_sc, w_dn, w_dn_sc, G, GT, affR, item_e, n_items, e_first, pc=False):
@@ -79,10 +101,10 @@ def moe_fp8_rows_tkg_m128(x, w_gu, w_gu_sc, w_dn, w_dn_sc, G, GT, affR, item_e, 
                   and tuple(e_first.shape) == (1, 1),
                   f"GT / affR / item_e / n_items / e_first shapes {tuple(GT.shape)} / {tuple(affR.shape)} / "
                   f"{tuple(item_e.shape)} / {tuple(n_items.shape)} / {tuple(e_first.shape)}")
-    TS = max(1, IL * M // PSUM_FMAX)  # plan 12: down PSUM slots per (ib, window) (2 at M 128)
+    # plan 12: down PSUM slots per (ib, window) and scatter PSUM banks (2 / 2 at 64 < M <= 128; plan 34: ceil)
+    TS, SS = psum_splits(M, IBh)
     ILs = IL // TS  # t columns of one down slot
-    SS = max(1, IBh * M // PSUM_FMAX)  # plan 12: scatter PSUM banks (2 at M 128)
-    NPS = N_PSUM - (SS - 1)  # block-partial ring banks (3 at M 128)
+    NPS = N_PSUM - (SS - 1)  # block-partial ring banks (3 at M > 64)
     kernel_assert(IL % TS == 0 and IBh % SS == 0 and ILs * M <= PSUM_FMAX and (IBh // SS) * M <= PSUM_FMAX
                   and NPS >= 2, f"plan 12: down / scatter PSUM split IL={IL} M={M} TS={TS} SS={SS}")
     kernel_assert(KB * Tb <= PSUM_FMAX and 2 * IL * Tb <= PSUM_FMAX // 2
@@ -98,8 +120,7 @@ def moe_fp8_rows_tkg_m128(x, w_gu, w_gu_sc, w_dn, w_dn_sc, G, GT, affR, item_e, 
     bf16 = x.dtype
 
     # plan 34: the down windows whose scale-accumulate runs on ScalarE + GpSimd (static; empty below M 64)
-    wins = DN_ACT_POOL_WINDOWS if M == M_SERVED else DN_ACT_POOL_WINDOWS_M128 if M == M_MAX else ()
-    act_pool = [] if pc else sorted({g % NGD for g in wins})
+    act_pool = [] if pc else sorted({g % NGD for g in act_windows(M)})
 
     parts = nl.ndarray((nprog, H, M), dtype=nl.float32, buffer=nl.shared_hbm)
 

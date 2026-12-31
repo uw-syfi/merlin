@@ -369,6 +369,7 @@ def test_one_token_request_ends_at_the_prefill(service):
 
 
 def test_client_disconnect_cancels_and_frees(service):
+    before = service.router(0)["replicas"][0]["stats"]["router"]["counters"]["cancels"]
     s = socket.create_connection(("127.0.0.1", service.port))
     body = json.dumps(dict(request_id="gone", token_ids=prompt_of(600, 1200), max_new_tokens=3000, ignore_eos=True))
     s.sendall(f"POST /generate HTTP/1.1\r\nHost: x\r\nContent-Length: {len(body)}\r\n\r\n{body}".encode())
@@ -376,15 +377,15 @@ def test_client_disconnect_cancels_and_frees(service):
     while b"token_ids" not in buf:  # the first streamed token: the request is decoding
         buf += s.recv(65536)
     s.close()
-    for _ in range(40):
-        # the default settle, as every other read here: the router pushes its statistics on a leader's emit, at
-        # least STATS_PUSH_S (0.5 s) after its last push, so a 0.5 s read could still return the push from before
-        # this request (inflight 0, cancels 0) and end this loop
-        router = service.router()["replicas"][0]["stats"]["router"]
-        if router["inflight"] == 0:
+    deadline = time.monotonic() + 30.0
+    router = service.router(0)["replicas"][0]["stats"]["router"]
+    while time.monotonic() < deadline:
+        router = service.router(0)["replicas"][0]["stats"]["router"]
+        if router["inflight"] == 0 and router["counters"]["cancels"] >= before + 1:
             break
+        time.sleep(0.1)
     assert router["inflight"] == 0 and router["arena"]["used_units"] == 0, router
-    assert router["counters"]["cancels"] >= 1, router
+    assert router["counters"]["cancels"] >= before + 1, router
     toks, _ = service.generate("after", prompt_of(601, 100), 5)  # still serving
     assert toks == pd_expected(prompt_of(601, 100), 5)
 

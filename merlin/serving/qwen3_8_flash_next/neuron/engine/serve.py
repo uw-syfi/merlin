@@ -110,7 +110,6 @@ def broadcast_now(t0: float, rank: int) -> float:
 def main_rank(rank, world, a):
     import torch
 
-    from merlin.serving.qwen3_8_flash_next.neuron import runtime as rt
     from merlin.serving.qwen3_8_flash_next.neuron.engine.launch import barrier, logger
 
     from .config import DEFAULT_IMPLS, EngineConfig

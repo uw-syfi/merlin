@@ -596,9 +596,11 @@ class CodedStore:
 
     def _inline_pool(self):
         if self._inline is None and self._n_inline > 1:
-            from concurrent.futures import ThreadPoolExecutor
-            self._inline = ThreadPoolExecutor(self._n_inline, thread_name_prefix="hkc-inline",
-                                              initializer=self._warm_kv)
+            with self.lock:
+                if self._inline is None and self._n_inline > 1:
+                    from concurrent.futures import ThreadPoolExecutor
+                    self._inline = ThreadPoolExecutor(self._n_inline, thread_name_prefix="hkc-inline",
+                                                      initializer=self._warm_kv)
         return self._inline
 
     def get_rows(self, keys, out: np.ndarray) -> None:
@@ -722,7 +724,9 @@ class CodedStore:
             new = _Blob(None, rec[:k].copy(), k, True)
         with self.lock:
             if self.recs[kind].get(key) is not blob:
-                self._release(new)
+                # `new.arr` was never added to `self.overflow`, so only return heap pages if allocated.
+                if new.pages is not None:
+                    self.heap.release(new.pages)
                 return
             self.recs[kind][key] = new
             self.n_raw -= 1

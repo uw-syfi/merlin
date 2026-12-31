@@ -27,6 +27,10 @@ AgentX UC C32 (`agentx_uc_c32()`, prefill regime "agentx_j7") is fitted to merli
     minus the synchronous host gap (7.12 ms, from the pipelined 1M pair) minus a live-row credit
     (7 ms x (1 - live rows / 64)), split by the i15 shares.
   - device KDA "snap" / "restore" ops: 12.9 ms each (`dev_snap_ms`; L432).
+Calibration 006 (`agentx_c006`, plan 13; merlin.records calibration-006.json): "head" is that j7 path again, for the
+result head 629d74a9 that j74 measured (it is not main's: j74's warm_ms are J7_PREFILL_MS within 0.2%), with j74's
+in-run 16-row verify; "pd" is calibration 005's P/D tables with the decode pool's in-run excess fitted to j75; "pd_c" adds
+integration C's levers (fuse 2 j64, the expert pass j66).
 
 Supports overriding individual L1 kernel costs from either:
   1. Merlin `KernelRow` JSONL (`kernel_bench.py --export rows.jsonl`), or
@@ -94,9 +98,39 @@ UNION_END_CREDIT: dict[tuple[int, int], float] = {
 # The base's (main, admission memo #84) in-run 16-row verify + 6.12 ms: merlin checks j7 / j9 rebased on glm5-trn2 j40's
 # C32 run (calibration 003 base_inrun_decode)
 BASE_INRUN_SPEC16_MS: dict[int, float] = {32768: 56.3, 131072: 59.7, 262144: 67.1, 393216: 70.3, 1048576: 82.7}
+# Calibration 003c (merlin.records glm-agentx-uc-c32/calibration-003c.json; runs/c32-miss-j31 scripts/costs.json, VER_M +
+# PRE_W_x111 + END), the head's operating point (main 51d52440 = j16's b6818f5 serving path): the 16-row verify rows
+# fitted to j16's in-run decode_ms_by_ctx, the prefill rows = j16's warm pass 1 x 1.11 (the in-run / warm factor of j31's
+# live steps), the union rows' end credits. Preset `agentx_c003c`; with the harness replay's salt "conv" it reproduces
+# j16 (calibration-004)
+C003C_SPEC16_MS: dict[int, float] = {32768: 52.5, 131072: 62.7, 262144: 64.6, 393216: 68.5, 1048576: 81.7}
+C003C_PREFILL_WARM_SCALE = 1.11
+C003C_PREFILL_MS: dict[tuple[int, int], float] = {
+    (2048, 196608): 757.1, (2048, 131072): 713.4, (2048, 65536): 667.2, (2048, 32768): 709.5, (1024, 262144): 534.7,
+    (1024, 196608): 497.2, (512, 1048576): 839.2, (512, 524288): 562.4, (512, 393216): 494.0, (512, 262144): 414.5,
+    (512, 196608): 381.5, (512, 131072): 348.5,
+}
+# calibration 003c's chaos variants: perturbations of two credits far below their fit's error that move the replay's
+# trajectory (the corpus run is chaotic), so their spread is the replay's own noise
+C003C_VARIANTS: tuple[dict[str, float], ...] = ({}, {"prefill_idle_group_credit_ms": 108.1},
+                                                 {"prefill_idle_group_credit_ms": 109.1},
+                                                 {"prefill_ctx_end_credit_ms": 1.024})
+# glm-agentx-uc-c32 plan 10's ESTIMATED deep 2048-row prefill steps (2048-row chunks past 196,608 on the prefill-only
+# replica; in-run at 4 busy groups on calibration 003c's basis), not measured: planner-ppool scripts/ppool_sim.py
+# DEEP2048 (2026-12-20). Plan 10's probe replaces them (its measured table, `measured_tables`). Their chunk-end credit
+# is the deep union rows' 0.1 (UNION_END_CREDIT at 2048 x 196,608 and 512 x 262,144 .. 1M), not the default 1.019
+PLAN10_DEEP2048_MS: dict[str, dict[int, float]] = {
+    "central": {262144: 805.0, 393216: 910.0, 524288: 1013.0, 1048576: 1389.0},
+    "optimistic": {262144: 787.0, 393216: 859.0, 524288: 926.0, 1048576: 1202.0},
+    "pessimistic": {262144: 822.0, 393216: 961.0, 524288: 1100.0, 1048576: 1575.0},
+}
+PLAN10_DEEP2048_END_CREDIT = 0.1
 J7_SPEC_PIPE_HOST_GAP_MS = 1.0  # the host share of a pipelined verify step (host_gap_decode_pipe_ms of the fit)
 # the host share of a synchronous verify step: the 1M step's pipelining credit (80.96 - 149.68 / 2 = 6.12) + 1.0
 J7_SPEC_SYNC_GAP_MS = J7_SPEC16_MS[1048576] - J7_SPEC16_PIPE_PAIR_1M_MS / 2 + J7_SPEC_PIPE_HOST_GAP_MS
+# a pipelined (back-to-back) full-width verify iteration's measured time maps to the verify tables' synchronous basis
+# (`verify_step_ms_override`: the step's sync host gap is taken off, the pipelined one added) by + this (6.12 ms)
+PIPELINED_TO_SYNC_MS = J7_SPEC_SYNC_GAP_MS - J7_SPEC_PIPE_HOST_GAP_MS
 # KDA prefill kernel per layer (kda.md issue 18 item 4, `kda_prefill_tkg2`, one core): T 2048 / 4096 = 1384.5 / 2683.0 us,
 # linear in T (512 / 1024 extrapolated): ms = 0.0865 + 0.000634 x T
 J7_KDA_PREFILL_LAYER_MS = (0.0865, 0.000634)
@@ -105,6 +139,139 @@ J7_KDA_PREFILL_LAYER_MS = (0.0865, 0.000634)
 # chunk ending in the bucket's top 15 % and 955.1 ms in its 50-75 % band (-180 ms; 2048x196608: 1,533.4 -> 1,343.5);
 # calibration 001 credited only past 262,144 (J7_CTX_END_FROM_001)
 J7_CTX_END_FROM_001 = 262144
+
+# ── Calibration 005 (glm-agentx-uc-c32 plan 13's follow-up, 2026-12-20; merlin.records calibration-005.json): the P/D
+# pools priced from that day's device tables; calibration 004 (the presets above) stays selectable (`replay --calibration`).
+# Plan 11 j53 (9cafeae2, dpool.json sha256 123274f5c7239b4d...): the decode-only replica (AGENTX_UC_C32_D, 90-page arena)
+# MTP k=3 verify, rows per DP group x the 131,072-step ladder: medians of 20 back-to-back pipelined iterations at full
+# width, ms per iteration (read to read). "slots": each row on its own request slot, the served addressing (calibration
+# 005's decode pool); "warm": every row on scratch slot 0, 0.8-3.1 ms faster (the sensitivity). Windows INVALID by j53's
+# frozen outside-load line (their medians stand as measured): slots 16x393216, 16x655360, 32x131072; warm 24x131072,
+# 24x393216, 32x917504
+J53_VERIFY_SLOTS_MS: dict[tuple[int, int], float] = {
+    (16, 131072): 53.77, (16, 262144): 55.67, (16, 393216): 59.78, (16, 524288): 60.75,
+    (16, 655360): 63.84, (16, 786432): 65.77, (16, 917504): 69.37, (16, 1048576): 71.93,
+    (24, 131072): 77.27, (24, 262144): 80.44, (24, 393216): 88.36, (24, 524288): 89.75,
+    (24, 655360): 93.11, (24, 786432): 97.34, (24, 917504): 100.97, (24, 1048576): 105.12,
+    (32, 131072): 94.4, (32, 262144): 98.49, (32, 393216): 108.82, (32, 524288): 112.23,
+    (32, 655360): 115.56, (32, 786432): 120.36, (32, 917504): 132.3, (32, 1048576): 142.99,
+}
+J53_VERIFY_WARM_MS: dict[tuple[int, int], float] = {
+    (16, 131072): 51.95, (16, 262144): 53.5, (16, 393216): 58.45, (16, 524288): 58.4,
+    (16, 655360): 61.74, (16, 786432): 64.81, (16, 917504): 67.85, (16, 1048576): 71.04,
+    (24, 131072): 74.32, (24, 262144): 77.69, (24, 393216): 87.52, (24, 524288): 87.79,
+    (24, 655360): 90.51, (24, 786432): 94.81, (24, 917504): 98.08, (24, 1048576): 103.13,
+    (32, 131072): 91.27, (32, 262144): 96.58, (32, 393216): 106.54, (32, 524288): 110.46,
+    (32, 655360): 113.65, (32, 786432): 119.28, (32, 917504): 130.32, (32, 1048576): 140.56,
+}
+J53_VERIFY_MS = {"slots": J53_VERIFY_SLOTS_MS, "warm": J53_VERIFY_WARM_MS}
+# Plan 10 j40 (c157a939, pd_prefill_probe.json sha256 416df6c946eba5ce...): the prefill-only replica's deep 2048-row
+# steps, warm pass 1 at 4 busy groups. That is calibration 003c's warm basis (j40's 2048 x 32k / 65k / 131k / 196k pass 1
+# = 638.8 / 597.2 / 640.5 / 683.5 ms, within 0.7% of j16's warm pass 1 that C003C_PREFILL_MS scales), so the in-run rows
+# are these x C003C_PREFILL_WARM_SCALE (802.9 / 917.3 / 1,014.0 / 1,404.1 ms: -0.3..+1.1% from PLAN10_DEEP2048_MS's
+# central estimates, which were in-run). Their chunk-end credit stays PLAN10_DEEP2048_END_CREDIT
+J40_DEEP2048_PASS1_MS: dict[int, float] = {262144: 723.36, 393216: 826.36, 524288: 913.53, 1048576: 1264.97}
+
+
+def c005_verify_rows(form: str = "slots", deployment: str = "pd") -> dict[tuple[int, int], float]:
+    """Calibration 005's verify rows {(B rows per group, C bucket): ms} on the tables' synchronous basis.
+
+    deployment "pd" (the decode-only pool): j53's `form` medians + PIPELINED_TO_SYNC_MS (6.12), so that a full-width
+    pipelined iteration prices at the measured median (table - the sync host gap 7.12 + the pipelined 1.0), with the
+    live-row credit below full width as before. This replaces calibration 004's pool level, C003C_SPEC16_MS (j16's
+    in-run colocated verify, which sits 2.6-3.7 ms above j53's slots form at 131k-1M and 3.9-5.0 above its warm form,
+    as profiler-deep found against j16's own warm steps) plus plan 11's row model. The 32,768 row (the 5-bucket ladder
+    of today's decode pool; no j53 shape) continues j53's 131k-262k segment down (unmeasured).
+    deployment "colocated" (one replica that also prefills): C003C_SPEC16_MS for 16 rows (j16's fit, unchanged) and, at
+    the 131k ladder's buckets, that table's 16-row value (linear between its rows) + j53's measured 24 / 32-row increment
+    over 16 rows at the bucket (in place of plan 11's row model)."""
+    j53 = J53_VERIFY_MS[form]
+    if deployment == "pd":
+        rows = {k: ms + PIPELINED_TO_SYNC_MS for k, ms in j53.items()}
+        lo, hi = j53[(16, 131072)], j53[(16, 262144)]
+        rows[(16, 32768)] = lo - (hi - lo) * (131072 - 32768) / 131072 + PIPELINED_TO_SYNC_MS
+        return rows
+    if deployment != "colocated":
+        raise ValueError(f"deployment {deployment!r}: 'pd' | 'colocated'")
+    t16 = sorted(C003C_SPEC16_MS.items())
+    rows = {(16, c): ms for c, ms in C003C_SPEC16_MS.items()}
+    for (b, c), ms in j53.items():
+        if b != 16:
+            rows[(b, c)] = _piecewise_linear(t16, c) + ms - j53[(16, c)]
+    return rows
+
+
+# ── Calibration 006 (glm-agentx-uc-c32 plan 13, 2026-12-21; merlin.records calibration-006.json): the campaign's first
+# measured E2Es, j74 (the result head 629d74a9, colocated) and j75 (integration B 0c843099, 8P:8D).
+# The head 629d74a9 is NOT main's serving path: it sits on base 2a794599 (12-09), before b6818f5b (DSA union + fused
+# front served by default, coalescing (4, 32)) that j16 measured and calibrations 003c-005 price as "the head". It
+# prefills on check j7's path (j74 service.log warm_ms, both replicas, within 0.2% of J7_PREFILL_MS: 512x1M 2,013 vs
+# j16's 756 ms, 2048x131072 1,185 vs 642) and coalesces (3, 8) (rank log: ">= 3 DP groups or a chunk held 8 decode
+# iterations"). Its decode rows are j74's in-run decode_ms_by_ctx, iteration-weighted over the two replicas (16 rows
+# only, synchronous table basis like C003C_SPEC16_MS: fitted so the replay's in-run matches; `agentx_c006_head`).
+J74_INRUN_SPEC16_MS: dict[int, float] = {32768: 46.76, 131072: 52.89, 262144: 62.05, 393216: 65.67, 1048576: 76.12}
+HEAD_629D74A9_COALESCE = (3, 8)
+# The head's 16-row verify rows: J7_SPEC16_MS + (J74_INRUN_SPEC16_MS - the replay's own in-run with J7_SPEC16_MS),
+# worker-p13c6 run hj7_v0 (47.47 / 49.67 / 56.89 / 63.16 / 76.55 at 32k / 131k / 262k / 393k / 1M)
+C006_HEAD_SPEC16_MS: dict[int, float] = {32768: 56.96, 131072: 61.48, 262144: 67.09, 393216: 72.23, 1048576: 80.53}
+# j75's decode pool in-run (final_state replicas[1].decode_ms_by_rows_ctx, whole run: the iteration as served, with the
+# imports' H2D pieces beside it (j63: +2.15 ms per piece-carrying iteration), the host loop (collect wait 4.37 ms mean)
+# and partial width)
+J75_D_INRUN_MS: dict[tuple[int, int], float] = {
+    (16, 131072): 52.86, (16, 262144): 56.96, (16, 393216): 61.88, (16, 524288): 61.45, (16, 655360): 78.02,
+    (16, 786432): 70.69, (24, 393216): 97.91, (24, 524288): 93.64, (24, 786432): 100.65,
+}
+# The decode pool's in-run excess over calibration 005's j53 pricing: J75_D_INRUN_MS - the calibration-006 replay's own
+# in-run per shape with no excess (worker-p13c6 run B6b_v0: 49.76 / 52.84 / 58.29 / 58.99 / 64.53 at 16 x 131k / 262k /
+# 393k / 524k / 786k, 96.95 at 24 x 786k). Shapes with few iterations take a neighbour's: 16 x 655k between 524k and
+# 786k (j75 7 iterations, 78.02), 16 rows past 786k as 786k, every 24 / 32-row shape as 24 x 786k (j75's 24-row
+# iterations are 90% at 786k; 24 x 393k reads +9.6 on ~20 iterations). Added to every P/D rung's decode rows, the
+# levers' deltas (fuse 2, the expert pass) subtracted after it: the excess is the iteration's surroundings, not its kernels
+C006_D_EXCESS_16_MS: dict[int, float] = {131072: 3.10, 262144: 4.12, 393216: 3.59, 524288: 2.46, 786432: 6.16}
+C006_D_EXCESS_24_MS = 3.70
+
+
+# Integration C's decode-pool levers, ms saved per verify iteration (the frozen C prediction's inputs, plan 24 00:24Z;
+# worker-p21 tools/sim_ic_p15.py sha256 f1a7e94f..., pass_j66.json sha256 c3642edd...): fuse 2 (plan 9 step 3, j64;
+# 16 / 24 rows from 262,144, linear in C between its buckets, flat past 1M; 0 below 262,144: Pl 4096 stays unfused) and
+# the expert pass with its routing kernel (plan 21 step 3, j66; linear in C between 131k / 786k / 1M, flat outside).
+# j68 measured the two together on C's served decode profile within 4% of their sum (24 rows: 8.76 / 23.97 / 30.15 at
+# 131k / 786k / 1M vs 8.38 / 24.81 / 30.75)
+J64_FUSE2_SAVED_MS: dict[int, dict[int, float]] = {16: {262144: 3.52, 393216: 6.63, 786432: 8.64, 1048576: 13.26},
+                                                    24: {262144: 6.49, 393216: 11.27, 786432: 15.42, 1048576: 21.30}}
+J66_PASS_SAVED_MS: dict[int, dict[int, float]] = {16: {131072: -1.23, 786432: -0.76, 1048576: -1.24},
+                                                   24: {131072: 8.38, 786432: 9.39, 1048576: 9.45},
+                                                   32: {131072: 7.93, 786432: 7.70, 1048576: 7.25}}
+# plan 35's D2 re-pricing (planner-export, 12-22): plan 21 step 4's numerically correct pass, j88's measured deltas
+# (served routed-row kernels minus pass, slots chain, 2 VALID rounds; the lead's message 01:07Z): linear in C between
+# 131k and 786k, the 786k value held above it (no bucket lies below 131k)
+J88_PASS_SAVED_MS: dict[int, dict[int, float]] = {16: {131072: -1.915, 786432: -1.075},
+                                                   24: {131072: 7.845, 786432: 7.78}}
+D_LEVERS = {"fuse2": (J64_FUSE2_SAVED_MS, 262144), "pass": (J66_PASS_SAVED_MS, 0), "pass_j88": (J88_PASS_SAVED_MS, 0)}
+
+
+def _lever_ms(table: dict[int, float], c: int, start: int) -> float:
+    if c < start:
+        return 0.0
+    pts = sorted(table.items())
+    return _piecewise_linear(pts, min(max(c, pts[0][0]), pts[-1][0]))
+
+
+def c006_verify_rows(form: str = "slots", levers: tuple = ()) -> dict[tuple[int, int], float]:
+    """Calibration 006's decode-pool verify rows: `c005_verify_rows(form, "pd")` + the in-run excess fitted to j75
+    (C006_D_EXCESS_16_MS linear in C between its buckets, flat outside; C006_D_EXCESS_24_MS for 24 / 32 rows), less
+    the named levers' measured savings (`D_LEVERS`: integration C runs ("fuse2", "pass"))."""
+    pts = sorted(C006_D_EXCESS_16_MS.items())
+    lo, hi = pts[0][0], pts[-1][0]
+    out = {}
+    for (b, c), ms in c005_verify_rows(form, "pd").items():
+        ms += _piecewise_linear(pts, min(max(c, lo), hi)) if b == 16 else C006_D_EXCESS_24_MS
+        for name in levers:
+            table, start = D_LEVERS[name]
+            if b in table:
+                ms -= _lever_ms(table[b], c, start)
+        out[(b, c)] = ms
+    return out
 
 
 def _agentx_row_factor(chunk_t: int) -> float:
@@ -256,7 +423,8 @@ class Glm5CostConfig:
     prefill_end_credit_override: tuple = ()
     # ((rows, C, ms), ...): replaces J7_SPEC16_MS rows, a run's own synchronous 16-row verify table (its warm pass 1
     # "spec 16xC" lines); with_overrides takes "16xC:ms;16xC:ms". 125fe29a-era runs measure 96.8-101.1 ms at 16x1048576
-    # against j7's 80.96
+    # against j7's 80.96. Rows with B != 16 (glm-agentx-uc-c32 plan 13: the decode pool's 24 / 32-row buckets, e.g. a
+    # measured table, `measured_tables`) are the B-row verify's own table on the same basis, priced like the 16-row one
     verify_step_ms_override: tuple = ()
     # 16-row verify: 7.0 ms x (1 - live rows / (16 x dp)) (j7 replica 0 served decode_ms_by_rows_ctx, ~5 live rows)
     verify_live_row_credit_ms: float = 7.0
@@ -411,6 +579,73 @@ class Glm5CostConfig:
         )
 
     @classmethod
+    def agentx_c003c(cls, variant: int = 0, deep2048: str | None = None) -> "Glm5CostConfig":
+        """`agentx_uc_c32()` at calibration 003c's central costs (`C003C_*`; the head's j16 operating point), its chaos
+        variant `variant` (0-3, `C003C_VARIANTS`). deep2048: with plan 10's estimated 2048-row steps past 196,608
+        ("central" | "optimistic" | "pessimistic", `PLAN10_DEEP2048_MS`), for its 2048-row chunk ladder."""
+        rows, ends = dict(C003C_PREFILL_MS), dict(UNION_END_CREDIT)
+        name = "glm53-agentx-uc-c32-c003c"
+        if deep2048:
+            rows.update({(2048, c): ms for c, ms in PLAN10_DEEP2048_MS[deep2048].items()})
+            ends.update({(2048, c): PLAN10_DEEP2048_END_CREDIT for c in PLAN10_DEEP2048_MS[deep2048]})
+            name += "-deep2048" + ("" if deep2048 == "central" else f"-{deep2048[:3]}")
+        cfg = replace(
+            cls.agentx_uc_c32(),
+            name=name + (f"-v{variant}" if variant else ""),
+            prefill_step_ms_override=tuple((t, c, ms) for (t, c), ms in sorted(rows.items())),
+            prefill_end_credit_override=tuple((t, c, v) for (t, c), v in sorted(ends.items())),
+            verify_step_ms_override=tuple((16, c, ms) for c, ms in sorted(C003C_SPEC16_MS.items())),
+        )
+        return cfg.with_overrides(C003C_VARIANTS[variant]) if C003C_VARIANTS[variant] else cfg
+
+    @classmethod
+    def agentx_c005(cls, deployment: str = "pd", verify_form: str = "slots", variant: int = 0) -> "Glm5CostConfig":
+        """Calibration 005: calibration 003c's central costs (the colocated head's j16 fit, unchanged) with plan 10
+        j40's measured deep 2048-row prefill steps (`J40_DEEP2048_PASS1_MS` x C003C_PREFILL_WARM_SCALE) and the verify
+        rows of `c005_verify_rows(verify_form, deployment)` (deployment "pd": the decode pool from plan 11 j53;
+        "colocated": j16's 16-row fit + j53's 24 / 32-row increments). Its chaos variants are calibration 003c's."""
+        base = cls.agentx_c003c()
+        rows = {(t, c): ms for t, c, ms in base.prefill_step_ms_override}
+        ends = {(t, c): v for t, c, v in base.prefill_end_credit_override}
+        rows.update({(2048, c): ms * C003C_PREFILL_WARM_SCALE for c, ms in J40_DEEP2048_PASS1_MS.items()})
+        ends.update({(2048, c): PLAN10_DEEP2048_END_CREDIT for c in J40_DEEP2048_PASS1_MS})
+        ver = c005_verify_rows(verify_form, deployment)
+        name = ("glm53-agentx-uc-c32-c005-" + ("pd" if deployment == "pd" else "colo")
+                + ("" if verify_form == "slots" else f"-{verify_form}") + (f"-v{variant}" if variant else ""))
+        cfg = replace(
+            base,
+            name=name,
+            prefill_step_ms_override=tuple((t, c, ms) for (t, c), ms in sorted(rows.items())),
+            prefill_end_credit_override=tuple((t, c, v) for (t, c), v in sorted(ends.items())),
+            verify_step_ms_override=tuple((b, c, ms) for (b, c), ms in sorted(ver.items())),
+        )
+        return cfg.with_overrides(C003C_VARIANTS[variant]) if C003C_VARIANTS[variant] else cfg
+
+    @classmethod
+    def agentx_c006(cls, deployment: str = "pd", verify_form: str = "slots", variant: int = 0) -> "Glm5CostConfig":
+        """Calibration 006. deployment "pd": calibration 005's P/D costs with the decode pool's in-run excess fitted to
+        j75 (`c006_verify_rows`); the hand-off is the runner's (pd_runner "runtime"); "pd_c": integration C's decode
+        pool (the same less fuse 2 and the expert pass, `D_LEVERS`). deployment "head": the result head
+        629d74a9's own serving path (module notes above J74_INRUN_SPEC16_MS): check j7's prefill rows and calibration
+        002's credits (`agentx_uc_c32`) with j74's in-run 16-row verify; replay with coalescing (3, 8)
+        (HEAD_629D74A9_COALESCE). Main's colocated replicas stay calibration 005's ("colocated", agentx_c005)."""
+        if deployment == "head":
+            cfg = replace(cls.agentx_uc_c32(), name="glm53-agentx-uc-c32-c006-head629" + (f"-v{variant}" if variant else ""),
+                          verify_step_ms_override=tuple((16, c, ms) for c, ms in sorted(C006_HEAD_SPEC16_MS.items())))
+        elif deployment in ("pd", "pd_c", "pd_cp", "pd_cj88"):  # plans 31 / 35 (planner-export): "pd_cp" =
+            # C-prime (fuse 2 only); "pd_cj88" = C-prime + plan 21 step 4's pass at j88's measured deltas
+            base = cls.agentx_c005("pd", verify_form)
+            levers = {"pd_c": ("fuse2", "pass"), "pd_cp": ("fuse2",),
+                      "pd_cj88": ("fuse2", "pass_j88")}.get(deployment, ())
+            rows = c006_verify_rows(verify_form, levers)
+            cfg = replace(base, name=base.name.replace("c005-pd", "c006-" + deployment.replace("_", "-"))
+                          + (f"-v{variant}" if variant else ""),
+                          verify_step_ms_override=tuple((b, c, ms) for (b, c), ms in sorted(rows.items())))
+        else:
+            raise ValueError(f"deployment {deployment!r}: 'pd' | 'pd_c' | 'head'")
+        return cfg.with_overrides(C003C_VARIANTS[variant]) if C003C_VARIANTS[variant] else cfg
+
+    @classmethod
     def agentx_i15(cls) -> "Glm5CostConfig":
         """The campaign's i15 AgentX fit (j23 / j24: prefill 2048 @ 32k / 131k / 262k = 760 / 1160 / 1560 ms), the
         `AGENTX_UC_C32` default before the j7 refit."""
@@ -461,7 +696,9 @@ class Glm5CostConfig:
             return cls.trn2_1chip()
         if key in ("AGENTX_C1", "AGENTX_UC_C1"):
             return cls.agentx_c1()
-        if key in ("AGENTX_C22", "AGENTX_UC_C32", "AGENTX_UC_C16"):  # C16: C32's layout, shapes and NEFFs
+        if key in ("AGENTX_C22", "AGENTX_UC_C32", "AGENTX_UC_C16", "AGENTX_UC_C64",
+                   "AGENTX_UC_C64_K1", "AGENTX_UC_C64_K3"):  # C32's layout and k 3 step prices (AGENTX_UC_C64 serves
+            # k 2 and AGENTX_UC_C64_K1 k 1: override them)
             return cls.agentx_uc_c32()
         if mtp_k == 0:
             return cls.r18_8k1k()
@@ -523,7 +760,11 @@ class Glm5CostModel:
                 self._prefill_rows.setdefault(t, []).append((c, ms))
             self._end_credit = {(t, c): ms for t, c, ms in self.cfg.prefill_end_credit_override}
             self._spec_table = dict(J7_SPEC16_MS)
-            self._spec_table.update({c: ms for _, c, ms in self.cfg.verify_step_ms_override})
+            self._spec_table.update({c: ms for b, c, ms in self.cfg.verify_step_ms_override if b == 16})
+            self._spec_rows: dict[int, dict[int, float]] = {}  # B != 16: that bucket's own verify table
+            for b, c, ms in self.cfg.verify_step_ms_override:
+                if b != 16:
+                    self._spec_rows.setdefault(b, {})[c] = ms
             # the j7 verify keeps the i15 formula's component shares, taken with every decode scale at 1
             self._i15_shares = Glm5CostModel(
                 replace(self.cfg, prefill_regime="agentx", decode_moe_scale=1.0, decode_dsa_scale=1.0,
@@ -533,6 +774,10 @@ class Glm5CostModel:
     @property
     def name(self) -> str:
         return self.cfg.name
+
+    def verify_rows_table(self) -> dict[int, dict[int, float]]:
+        """The verify row buckets B != 16 with their own table (`verify_step_ms_override`) -> {B: {C: ms}}."""
+        return dict(getattr(self, "_spec_rows", {}))
 
     def with_bench_rows(
         self,
@@ -646,14 +891,17 @@ class Glm5CostModel:
 
     def _price_verify_j7(self, step: StepSummary) -> StepCost:
         """A 16-row MTP k=3 verify step: the j7 table time - the synchronous host gap - the live-row credit, split by
-        the i15 formula's component shares at this bucket, each times its decode scale."""
+        the i15 formula's component shares at this bucket, each times its decode scale. A B-row bucket with its own
+        table (`verify_step_ms_override` rows B != 16) is priced the same way from it (live rows of B x dp)."""
         c = self.cfg
         extra = step.extra or {}
+        rows = int(extra.get("shape_b") or 16)
+        table = self._spec_table if rows == 16 else self._spec_rows[rows]
         ctx_bucket = int(extra.get("shape_c") or max(32768, step.max_context))
-        step_ms = self._spec_table.get(ctx_bucket)
+        step_ms = table.get(ctx_bucket)
         if step_ms is None:
-            step_ms = _piecewise_linear(sorted(self._spec_table.items()), ctx_bucket)
-        live_credit = c.verify_live_row_credit_ms * max(0.0, 1.0 - step.decode_rows / (16 * c.dp))
+            step_ms = _piecewise_linear(sorted(table.items()), ctx_bucket)
+        live_credit = c.verify_live_row_credit_ms * max(0.0, 1.0 - step.decode_rows / (rows * c.dp))
         device_ms = step_ms - J7_SPEC_SYNC_GAP_MS - live_credit
         shares = self._i15_shares._price_decode_or_verify(step).breakdown
         parts = {k: v for k, v in shares.items() if k not in ("host_gap", "host_kv_dma")}
@@ -763,7 +1011,7 @@ class Glm5CostModel:
         c = self.cfg
         extra = step.extra or {}
         if (self._j7 and step.step_kind == "verify" and step.draft_tokens == 3 and not extra.get("solo")
-                and int(extra.get("shape_b") or 16) == 16):
+                and (int(extra.get("shape_b") or 16) == 16 or int(extra.get("shape_b") or 16) in self._spec_rows)):
             return self._price_verify_j7(step)
         # every other decode / verify shape (solo and 8-row verify of the C1 profiles, plain decode, MTP k=1) keeps
         # the i15 formula below

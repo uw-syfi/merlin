@@ -1,4 +1,4 @@
-"""c32-mtp plan 1 stage 2: the KDA decode kernel's chain-of-4 mode (`kda.kda_decode_in_place_quad`, the MTP k = 3
+"""c32-mtp plan 1 stage 2: the KDA decode kernel's chain-of-4 mode (`kda.kda_decode_in_place_chain`, the MTP k = 3
 verify: rows 4 i .. 4 i + 3 = consecutive positions of one request) on the NKI CPU simulator (layer 4, TP 8 shards),
 against four sequential served in-place steps (`kda_decode_in_place`, ip_q) on copies of the pools (as
 test_kda_pair.py): step r = every chain's row r on its own working slot (a copy of the input slot), the snapshot taken
@@ -48,7 +48,7 @@ def test_quad_equals_four_sequential_steps(rank, B):
     so = torch.tensor(outs, dtype=torch.int32)
     with torch.no_grad():
         cc, sc = cp.clone(), sp.clone()
-        p_q = K.kda_decode_in_place_quad(x, w, cc, sc, sl, so)
+        p_q = K.kda_decode_in_place_chain(x, w, cc, sc, sl, so, 4)
         cr, sr = cp.clone(), sp.clone()
         work = torch.tensor([ins[i] + L for i in range(n)], dtype=torch.int32)
         cr[work.long()], sr[work.long()] = cp[torch.tensor(ins)], sp[torch.tensor(ins)]

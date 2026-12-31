@@ -36,7 +36,7 @@ def ecfg(snaps=6, arena=None):
 class Rig:
     """A scheduler with prefix reuse + the stub's device-state model (one rank: the model covers every group)."""
 
-    def __init__(self, snaps=6, arena=None, copy=True, align=64, host=0):
+    def __init__(self, snaps=6, arena=None, copy=True, align=64, host=0, memo=True):
         self.e, prof = ecfg(snaps, arena)
         self.eng = StubEngine(dataclasses.replace(self.e, world=self.e.world), 0, self.e.world, log=lambda *a: None)
         self.eng.step_s = {k: 0.0 for k in self.eng.step_s}
@@ -44,7 +44,7 @@ class Rig:
                                    warmed=S.warm_shapes(self.e), strict=True, spec={"mode": "real", "al": 3.0},
                                    continuous=True, prefix={"snaps": snaps, "copy": copy, "align": align,
                                                             "host_bytes": host, "page_bytes": HPAGE,
-                                                            "snap_bytes": HSNAP},
+                                                            "snap_bytes": HSNAP, "memo": memo},
                                    on_admit=self.eng.on_admit)
         self.out: dict[int, list] = {}
         self.cached: dict[int, int] = {}
@@ -381,7 +381,7 @@ def test_host_tier_reloads_evicted_entries():
         assert r.out[100 + k] == greedy(sess[k][1], 8)
     want = (len(sess[0][0]) - 2) // SNAP_ALIGN * SNAP_ALIGN
     assert all(r.cached[100 + k] == want for k in range(6)), r.cached
-    # (reloaded host entries freed; the device holds exactly the cache's host entries)
+    # (reloaded host entries kept, plan 8; the device holds exactly the cache's host entries)
     assert st["host_hits"] >= 1 and set(r.eng.host) == {h for g in r.sc.cache.hosts for h in g}
     kinds = [op[0] for _, _, ops in r.log if ops for o in ops for op in o]
     assert "spill" in kinds and "spill_snap" in kinds and "fill" in kinds and "fill_snap" in kinds
@@ -432,6 +432,46 @@ def test_host_tier_spills_on_snapshot_slot_eviction():
     assert all(r.cached[100 + k] > 0 for k in range(5)), r.cached
 
 
+def _pin_j31(memo):
+    """Session X's turn 0 (30000 tokens, snapshot 28672 at align 2048, as served) is pushed out of group 0's arena by
+    session Y's and spilled; X's turns 1 and 2 add 300 tokens each, so their prompts end inside the page of their
+    reuse point and take no snapshot (their device entries are dropped at release); turn 3 adds 2000 and snapshots."""
+    r = Rig(arena=24 * PAGE, host=10 ** 9, align=2048, memo=memo)
+    x = turns(150, 30000, [300, 300, 2000, 100])
+    r.add(1, x[0])
+    r.run()
+    r.add(2, turns(151, 30000, [])[0])
+    r.run()
+    assert r.sc.cache.stats["host_spills"] == 1 and r.cached[1] == r.cached[2] == 0
+    (hx,) = r.sc.cache.hosts[0]
+    for i in range(1, 5):
+        r.add(2 + i, x[i])
+        r.run()
+        assert r.out[2 + i] == greedy(x[i], 8)
+        assert set(r.eng.host) == {h for g in r.sc.cache.hosts for h in g}  # (engine / cache parity)
+    return r, x, hx
+
+
+@pytest.mark.parametrize("memo", [True, False])
+def test_host_hit_without_snapshot_reloads_again(memo):
+    """Plan 8, the j31 pin (rid 600 -> 646): a host-hit turn whose prompt ends inside its reuse point's page takes no
+    snapshot, so its device entry is dropped at release; with the host entry consumed by the hit, the next turn
+    re-prefilled from 0. Kept, it is reloaded by the next turn, and the one after (the stub's device model checks
+    every reused token and the KDA state); the turn that snapshots is then reused in place. Memo on and off plan
+    alike."""
+    r, x, hx = _pin_j31(memo)
+    r0 = 28672
+    assert r.cached[3] == r.cached[4] == r.cached[5] == r0 and r.cached[6] == (len(x[3]) - 2) // 2048 * 2048
+    fills = [op for _, _, ops in r.log if ops for o in ops for op in o if op[0] in ("fill", "fill_snap")]
+    assert {op[1] for op in fills} == {hx} and sum(op[0] == "fill_snap" for op in fills) == 3
+    st = r.sc.cache.stats
+    assert st["host_hits"] == 3 and st["misses"] == 2 and st["inplace"] == 1 and hx in r.sc.cache.hosts[0]
+    o = _pin_j31(not memo)[0]
+    assert o.log == r.log and o.cached == r.cached and o.sc.cache.tick == r.sc.cache.tick
+    drop = ("waits_memo", "hash_memo")
+    assert {k: v for k, v in o.sc.cache.stats.items() if k not in drop} == {k: v for k, v in st.items() if k not in drop}
+
+
 @pytest.mark.parametrize("seed", [1, 2, 3, 4])
 def test_random_sessions_host_tier(seed):
     """test_random_sessions with longer sessions and a small host budget: every output right, the host tier used."""
@@ -479,8 +519,102 @@ def test_host_tier_unit_lookup():
     assert d2.kind == "host" and d2.r == 36864 and d2.group == 0
     assert [o[0] for o in d2.ops] == ["fill"] * 9 + ["fill_snap"] and [o[2] for o in d2.ops[:9]] == list(range(9))
     assert all(len(o[3]) == 2 for o in d2.ops[:9])  # (HOST_PAGES per rank, cp 1)
-    assert not c.hosts[0] and c.host_used == [0, 0]
+    # plan 8: the reloaded entry is kept: still indexed, its bytes still counted, refreshed to the admission's tick
+    (h,) = c.hosts[0].values()
+    assert {o[1] for o in d2.ops} == {h.hid} and h.used == c.tick
+    assert c.host_used == [h.nbytes, 0] and h.nbytes == 18 * HPAGE + HSNAP  # (18 pages, 9 chunks)
     c.check()
+    # another continuation, diverging from q right after the reuse point, reloads the same entry again
+    q2 = p[:36865] + text(73, 2000)
+    d3 = c.admit(3, q2, None, len(q2) - 2, 22 * PAGE, lambda g: True)
+    assert d3.kind == "host" and d3.r == 36864 and d3.group == 0 and {o[1] for o in d3.ops} == {h.hid}
+    assert c.take_ops() == [[], []] and c.hosts[0] == {h.hid: h} and h.used == c.tick
+    assert c.stats["host_hits"] == 2 and c.stats["host_drops"] == 0
+    c.check()
+
+
+def _spilled(c, rid, seed, n=20000, pages=11):
+    """A session's turn of n tokens admitted (a miss), snapshotted at its last 64-multiple before n - 2, released and
+    evicted into the host tier -> (its prompt, the new host entry). Queued ops are discarded."""
+    p = text(seed, n)
+    d = c.admit(rid, p, None, n - 2, pages * PAGE, lambda g: True)
+    assert d.kind == "miss" and c.snapshot(d.entry, (n - 2) // 64 * 64) is not None
+    c.release(d.entry)
+    c._evict(d.entry)
+    c.take_ops()
+    return p, max(c.hosts[d.group].values(), key=lambda h: h.hid)
+
+
+def _idle(c, rid, seed, n=20000, pages=11):
+    """A session's turn of n tokens left idle on the device with its snapshot (9 pages of 20000 tokens)."""
+    p = text(seed, n)
+    d = c.admit(rid, p, None, n - 2, pages * PAGE, lambda g: True)
+    assert d.kind == "miss" and c.snapshot(d.entry, (n - 2) // 64 * 64) is not None
+    c.release(d.entry)
+    return d.entry
+
+
+def test_host_hit_never_drops_its_own_entry():
+    """Plan 8, the budget: the entries a host hit's admission drops spill, and those spills drop LRU host entries
+    past the budget (hdrop ops that run before the hit's fill ops), never the hit's own (kept) entry; a spill that would
+    fit only by dropping it is skipped instead."""
+    c = PrefixCache(1, 32 * PAGE, 4, host_bytes=10 ** 6, page_bytes=HPAGE, snap_bytes=HSNAP)
+    p1, h1 = _spilled(c, 1, 80)
+    cost = h1.nbytes
+    assert cost == 10 * HPAGE + HSNAP  # (snapshot 19968: 10 pages)
+    # (a) the budget holds h1 and nothing more: the spill of the idle entry the hit drops is skipped, h1 is kept
+    c.host_bytes = 2 * cost - 1
+    e2 = _idle(c, 2, 81)
+    q = p1 + text(82, 4000)
+    need = (32 - 1 - e2.alloc // PAGE + 1) * PAGE  # one page more than the free arena: e2 must go
+    d = c.admit(3, q, None, len(q) - 2, need, lambda g: True)
+    assert d.kind == "host" and d.r == h1.valid and {o[1] for o in d.ops} == {h1.hid}
+    assert e2.eid not in c.entries[0] and c.hosts[0] == {h1.hid: h1} and c.host_used == [cost]
+    assert c.take_ops() == [[]]  # (no spill, no hdrop)
+    assert c.stats["host_spills"] == 1 and c.stats["host_drops"] == 0
+    c.check()
+    # (b) room for one more entry once an older one goes: the spill drops that one (LRU), never h1
+    c2 = PrefixCache(1, 32 * PAGE, 4, host_bytes=10 ** 6, page_bytes=HPAGE, snap_bytes=HSNAP)
+    p1, h1 = _spilled(c2, 1, 80)
+    _, h0 = _spilled(c2, 2, 83)  # more recent than h1 before h1's hit
+    assert h1.used < h0.used and h0.nbytes == h1.nbytes == cost
+    c2.host_bytes = 3 * cost - 1
+    e2 = _idle(c2, 3, 81)
+    d = c2.admit(4, q, None, len(q) - 2, need, lambda g: True)
+    assert d.kind == "host" and {o[1] for o in d.ops} == {h1.hid}
+    ops = c2.take_ops()[0]
+    h2 = max(c2.hosts[0].values(), key=lambda h: h.hid)
+    assert ops[0] == ("hdrop", h0.hid) and [o[0] for o in ops[1:]] == ["spill"] * 5 + ["spill_snap"]
+    assert {o[1] for o in ops[1:]} == {h2.hid} and set(c2.hosts[0]) == {h1.hid, h2.hid}
+    assert c2.host_used == [2 * cost] and c2.stats["host_drops"] == 1
+    c2.check()
+
+
+@pytest.mark.parametrize("memo", [True, False])
+def test_host_hit_wait_changes_nothing(memo):
+    """Plan 8 + the admission memo: a host hit that waits (its group has no free slot, or no room: a live extent)
+    changes nothing, the kept entry's LRU tick included; placed, it refreshes the tick. Memo on and off decide alike."""
+
+    def drive(memo):
+        c = PrefixCache(2, 32 * PAGE, 4, host_bytes=10 ** 6, page_bytes=HPAGE, snap_bytes=HSNAP, memo=memo)
+        p1, h1 = _spilled(c, 1, 84)
+        live = c.admit(2, text(85, 40000), None, 39998, 26 * PAGE, lambda g: g == 0)  # holds group 0's arena
+        assert live.kind == "miss" and live.group == 0
+        q = p1 + text(86, 3000)
+        trace = []
+        for ok in (lambda g: g != 0, lambda g: True, lambda g: True):  # no slot; no room (the live extent)
+            d = c.admit(3, q, None, len(q) - 2, 12 * PAGE, ok)
+            trace.append((d.kind, d.group, c.tick, h1.used, c.version, c.host_used[:]))
+            assert (d.kind, d.group) == ("wait", 0) and h1.used < c.tick
+        used = h1.used
+        c.release(live.entry)
+        d = c.admit(3, q, None, len(q) - 2, 12 * PAGE, lambda g: True)
+        assert d.kind == "host" and d.r == h1.valid and h1.used == c.tick > used and h1.hid in c.hosts[0]
+        trace.append((d.kind, d.group, d.r, d.ops, c.tick, h1.used, c.take_ops(), c.host_used[:]))
+        c.check()
+        return trace, {k: v for k, v in c.stats.items() if k not in ("waits_memo", "hash_memo")}
+
+    assert drive(memo) == drive(not memo)
 
 
 # ---------------------------------------------------------------------------------------------- engine op regions (CPU)
@@ -545,7 +679,8 @@ def test_engine_host_ops_cpu():
     """Plan 2: `Engine.run_ops` host-tier ops in eager torch on CPU, CP-8 striped (tp rank 3 of group 1): a spill of
     16 logical pages keeps this rank's 2 physical pages and its KDA snapshot shard; a fill into another stripe-aligned
     extent writes exactly those bits there (and the snapshot into a KDA slot), nothing else; other groups' ops and
-    a rank without pages in a chunk launch nothing; fill_snap and hdrop free the host entry."""
+    a rank without pages in a chunk launch nothing; plan 8: a fill_snap keeps the host entry, a second reload of it
+    into other pages and another KDA slot writes the same bits again, and only hdrop frees it."""
     from types import SimpleNamespace
 
     import torch
@@ -581,7 +716,8 @@ def test_engine_host_ops_cpu():
     assert e.host[7][0][0].shape == (2, PAGE, 8)
     E.Engine.run_ops(e, [[], [("fill", 7, 0, dst[:8]), ("fill", 7, 1, dst[8:]), ("fill", 7, 2, (64, 65)),
                               ("fill_snap", 7, 6)]])
-    assert not e.host
+    assert set(e.host) == {7}  # plan 8: kept
+    host7 = {k: tuple(x.clone() for x in v) if v is not None else None for k, v in e.host[7].items()}
     for lat, lat0 in ((e.lat[3], before["lat"][3]), (e.mpools[0], m0)):
         for s_, d_ in ((1, 8), (2, 9)):
             assert torch.equal(lat[d_ * PAGE:(d_ + 1) * PAGE], lat0[s_ * PAGE:(s_ + 1) * PAGE])
@@ -591,6 +727,24 @@ def test_engine_host_ops_cpu():
         assert torch.equal(e.conv[L][6], e.sconv[L][2]) and torch.equal(e.ssm[L][6], e.sssm[L][2])
         keep = [i for i in range(9) if i != 6]
         assert torch.equal(e.ssm[L][keep], before["ssm"][L][keep])
+    # plan 8: the kept entry reloaded again, into logical pages 80..95 (rank 3: 83, 91 = physical 10, 11) and KDA slot 8
+    mid = {k: {L: t.clone() for L, t in getattr(e, k).items()} for k in ("conv", "ssm", "lat")}
+    E.Engine.run_ops(e, [[], [("fill", 7, 0, tuple(range(80, 88))), ("fill", 7, 1, tuple(range(88, 96))),
+                              ("fill", 7, 2, (80, 81)), ("fill_snap", 7, 8)]])
+    assert set(e.host) == {7}
+    for k, v in host7.items():  # the host copy is unchanged by its reloads
+        assert (v is None) == (e.host[7][k] is None) and (v is None or all(torch.equal(a, b) for a, b in
+                                                                          zip(v, e.host[7][k])))
+    for lat, lat0 in ((e.lat[3], before["lat"][3]), (e.mpools[0], m0)):
+        for s_, d_ in ((1, 8), (2, 9), (1, 10), (2, 11)):
+            assert torch.equal(lat[d_ * PAGE:(d_ + 1) * PAGE], lat0[s_ * PAGE:(s_ + 1) * PAGE])
+        assert torch.equal(lat[:8 * PAGE], lat0[:8 * PAGE])
+    assert torch.equal(e.lat[3][:10 * PAGE], mid["lat"][3][:10 * PAGE])
+    for L in kda:
+        assert torch.equal(e.conv[L][8], e.conv[L][6]) and torch.equal(e.ssm[L][8], e.ssm[L][6])
+        assert torch.equal(e.ssm[L][8], e.sssm[L][2]) and torch.equal(e.ssm[L][:8], mid["ssm"][L][:8])
+    E.Engine.run_ops(e, [[], [("hdrop", 7)]])
+    assert not e.host
     E.Engine.run_ops(e, [[], [("spill", 8, 0, src[:8]), ("hdrop", 8)]])
     assert not e.host
 

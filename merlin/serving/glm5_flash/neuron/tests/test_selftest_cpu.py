@@ -1136,6 +1136,51 @@ def test_prefill_reference_rows_cover_every_tile():
     assert torch.allclose(wts.sum(-1), torch.full((64,), 2.5)) and bool((wts > 0).all())
 
 
+def test_m96_native_case_on_the_decode_pool():
+    """glm-agentx-uc-c32 plan 34: the decode-only replica (AGENTX_UC_C32_PD_D, MTP k = 3, verify M 64 / 96) registers
+    moe_m96_native under moe_m64's codes after its moe_m96_<routing> cases; on real layer-3 weights with the decode
+    copies (the fused path: the routing kernel's owner form + the routed kernel on the 13-row stack, simulated) the
+    native M 96 partial is bit for bit its padded 128-row control's and far below TOL against fp32; a native kernel
+    off by 2^-10 relative on one element FAILs it (inf, exit 23)."""
+    if not Path(MODEL_DIR, "config.json").exists():
+        pytest.skip(f"checkpoint not mounted at {MODEL_DIR}")
+    rank = 0
+    eng = CpuEngine(rank, mtp_k=3, prof=S.PROFILES["AGENTX_UC_C32_PD_D"])
+    assert moe.owner_on(eng.w[selftest.LAYER]["ffn"]) and eng.ecfg.dp * 24 == 96
+    logs = []
+    all_cs = selftest.device_cases(eng, rank, 32, logs.append, compile_fn=lambda f: f)
+    names = [c.name for c in all_cs]
+    assert names.index("moe_m96_native") == names.index("moe_m96_hot") + 1
+    cs = [c for c in all_cs if c.name == "moe_m96_native"]
+    assert [(c.name, c.test) for c in cs] == [("moe_m96_native", "moe_m64")]
+    lines = []
+    recs = selftest.run(cs, lines.append, exit=False)
+    assert recs[0]["ok"] and recs[0]["rel_err"] <= 2e-3, recs
+    native = [ln for ln in logs if "selftest moe M=96 native vs padded to 128 rows (fused 12-slot routed path" in ln]
+    assert len(native) == 1 and "bitwise True" in native[0], native
+    real = moe._FP8_ACTIVE_M128[moe.KERNEL_PROGS]
+    hit = {}
+
+    def off(*args):  # the native call (96 kernel rows) only: its first nonzero partial element x (1 + 2^-10)
+        parts = real(*args)
+        if args[0].shape[0] == 96:
+            parts = parts.clone()
+            j = int(parts[0].reshape(-1).nonzero()[0])
+            hit["row"] = j % 96
+            parts[0].view(-1)[j] *= 1.0 + 2.0 ** -10
+        return parts
+
+    prev = moe.use_fp8_active_kernel(off)
+    try:
+        with pytest.raises(selftest.SelfTestExit) as ex:
+            selftest.run(cs, lines.append, exit=False)
+    finally:
+        moe.use_fp8_active_kernel(prev)
+    assert ex.value.code == selftest.exit_code("moe_m64", "fail") == 23
+    assert any(ln.startswith("SELFTEST FAIL moe_m96_native inf") for ln in lines), lines
+    assert any(f"rows differing [{hit['row']}]" in ln for ln in logs), logs[-4:]
+
+
 def _record(rank, recs):
     import json
 

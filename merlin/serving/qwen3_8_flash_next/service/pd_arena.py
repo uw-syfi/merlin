@@ -30,6 +30,7 @@ import os
 from dataclasses import dataclass, field
 
 from . import vma_split
+from .env import env_float
 
 UNIT = 13 * (16384 + 16384 + 2048)  # 452,608 B
 
@@ -41,10 +42,10 @@ ARENA_ENV = "FLASHNEXT_PD_ARENA_GB"
 
 def arena_bytes(profile, env=None) -> int:
     """One hand-off arena's bytes (whole units): FLASHNEXT_PD_ARENA_GB when set, else the profile's arena_bytes."""
-    v = (os.environ if env is None else env).get(ARENA_ENV)
-    n = int(float(v) * 10**9) if v else int(profile.arena_bytes)
+    gb = env_float(ARENA_ENV, -1.0, env)
+    n = int(gb * 10**9) if gb >= 0.0 else int(profile.arena_bytes)
     if n < UNIT:
-        raise ValueError(f"{ARENA_ENV}={v!r}: an arena must hold at least one {UNIT} B unit")
+        raise ValueError(f"{ARENA_ENV}={gb!r}: an arena must hold at least one {UNIT} B unit")
     return n // UNIT * UNIT
 
 

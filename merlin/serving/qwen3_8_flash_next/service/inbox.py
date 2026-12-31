@@ -27,7 +27,7 @@ also counts the records still buffered after the drain. Cumulative counts: stats
 from __future__ import annotations
 
 import collections
-import os
+from .env import env_bool
 import queue
 import threading
 import time
@@ -39,10 +39,7 @@ IDLE_WAIT_S = 0.005  # the leader's inbox wait when it has nothing to run (retur
 
 
 def reader_enabled(env=None) -> bool:
-    v = (os.environ if env is None else env).get(READER_ENV, "0") or "0"
-    if v not in ("0", "1"):
-        raise ValueError(f"{READER_ENV} must be 0 or 1, got {v!r}")
-    return v == "1"
+    return env_bool(READER_ENV, False, env, strict=True)
 
 
 def _qsize(q) -> int | None:

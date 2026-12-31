@@ -59,6 +59,21 @@ class EngineConfig:
     # Profile.dsa_cp_fuse): 0 the unfused site; 1 / 2 fold its torch glue (2: also the indexer scores) into its kernels
     # on one-request sites (ops/dsa.md "CP decode site fusion")
     dsa_cp_fuse: int = 0
+    # glm-agentx-uc-c32 plan 9 step 3: the verify row buckets (spec_rows; spec_n rows per request) whose multi-request
+    # sites also run level 2 with the indexer scores in the select kernel (`dsa.set_cp_fuse` rows, `dsa._fuse_level`;
+    # Profile.dsa_cp_fuse_rows); empty: only one-request sites fuse (as before)
+    dsa_cp_fuse_rows: tuple = ()
+    # glm-agentx-uc-c32 plan 56: the CP decode combine on a striped arena (dsa.CP_COMBINE, set by the Engine beside
+    # CP_FUSE, `dsa.set_cp_combine`; Profile.dsa_cp_combine): "xla" (default) the torch ops of `dsa._cp_combine`;
+    # "nki" the lse merge and the weighted partials' layout as one NKI program, bitwise them, at the (rows, context
+    # bucket) pairs of dsa_cp_combine_buckets only (dsa.CP_COMBINE_BUCKETS; Profile.dsa_cp_combine_buckets: the CPU
+    # compile gate's spill-equal buckets); every other bucket keeps the XLA ops
+    dsa_cp_combine: str = "xla"
+    dsa_cp_combine_buckets: tuple = ()
+    # glm-agentx-uc-c64 plan 6 (C32 plan 49): 1 = the verify's LM head and every MTP draft pass's run vocab-parallel over
+    # the world (`spec_vp`: a rank scores 1 / world of the vocab on every DP group's rows), 0 = over the TP group. The
+    # ids are the same; self-tested at startup when 1 (`selftest_vp.lm_head_vp_cases`)
+    lm_head_vp: int = 0
     # AgentX stage 0 (j17): a prefill step whose deepest chunk start + the full chunk (max(prefill_buckets)) passes
     # this position runs the small chunk (min(prefill_buckets) rows) at the top context bucket; every other step the
     # full chunk at its own bucket (0: the plain bucket rule). The long-context prefill DSA region's scratch is
@@ -84,11 +99,25 @@ class EngineConfig:
     # "channel" (i15-gpu plan 1: re-encoded at load to one fp32 scale per output channel; the per-channel prefill /
     # decode kernels). Every MoE shard of the engine, the MTP layer's included, is built with it.
     expert_scales: str = "block"
+    # glm-agentx-uc-c32 plan 38: the routed decode MoE's item-local down projection at 64 < M <= 128 gathered rows
+    # (Profile.moe_local; the Engine sets moe.DECODE_LOCAL from it, `moe.set_decode_local`): "a" bitwise the M <= 128
+    # body, "b" re-associated; "" (default) the M <= 128 body. M <= 64 and per-channel shards are unaffected.
+    moe_local: str = ""
+    # glm-agentx-uc-c64 plan 7: the prefill MoE partial at 4096 < M <= 8192 gathered rows born BF16 (kernel iprbh) in
+    # place of the fp32 partial (ipz) + one cast (Profile.moe_prefill_m8192_bf16; `moe.set_prefill_m8192_bf16`)
+    moe_prefill_m8192_bf16: bool = False
     # The latency layout (engine/l64.py): "dp" decodes on this layout; "l64" prefills on it and decodes on the 64-rank
     # latency replica over every core of the launch, this layout being one of its `halves` prefill halves of `world`
     # ranks; its one decode bucket is the latency decode's row bucket (`l64_rows`). The scheduler's groups are then the
     # `pgroups` = dp x halves (half, group) pairs, interleaved: scheduler group v is group v // halves of half
     # v % halves, so the least-loaded placement alternates halves and each half prefills its own requests' chunks.
+    # glm-agentx-uc-c32 plan 10: "pd_prefill", the prefill-only replica of a P/D layout (`pd_prefill`): it never
+    # decodes, so it loads no decode-only state (no MoE decode copy slots, no verify KDA ring or verify NEFFs); the MTP
+    # layer's DSA caches are still filled over every chunk (`mtp_fill`) for the hand-off to the decode replica; every
+    # chunk runs max(prefill_buckets) rows at every depth (the small buckets for tails, `prefill_shape`).
+    # glm-agentx-uc-c32 plan 11: "pd_decode", the P/D design's decode-only replica: the "dp" layout's decode (its MoE
+    # decode copy slots, MTP verify iterations, KDA ring) with no prefill of its own (the profile warms only verify
+    # shapes; a request's caches arrive from a prefill replica).
     decode_layout: str = "dp"
 
     @property
@@ -173,9 +202,28 @@ class EngineConfig:
 
     @property
     def dp_decode(self) -> bool:
-        """Does this layout decode (decode_layout "dp")? The latency layout decodes on its own shards (engine/l64.py),
-        so its prefill halves load no decode-only weights (the MoE shards' decode copy slots)."""
-        return self.decode_layout == "dp"
+        """Does this layout decode (decode_layout "dp", or plan 11's decode-only "pd_decode")? The latency layout decodes
+        on its own shards (engine/l64.py), so its prefill halves load no decode-only weights (the MoE shards' decode
+        copy slots)."""
+        return self.decode_layout == "dp" or self.pd_decode
+
+    @property
+    def pd_decode(self) -> bool:
+        """glm-agentx-uc-c32 plan 11: the P/D decode-only replica (decode_layout "pd_decode"): it decodes as "dp" and
+        runs no prefill step (warm-up, self-tests: verify shapes only)."""
+        return self.decode_layout == "pd_decode"
+
+    @property
+    def pd_prefill(self) -> bool:
+        """glm-agentx-uc-c32 plan 10: the prefill-only replica of a P/D layout (decode_layout "pd_prefill")."""
+        return self.decode_layout == "pd_prefill"
+
+    @property
+    def mtp_fill(self) -> bool:
+        """The MTP layer (engine/spec.py) is loaded and its DSA caches filled over every prefill chunk: with the "dp"
+        layout's verify (`dp_spec`), and on the prefill-only replica (plan 10: no verify state; the decode replica
+        reads the filled caches after the hand-off). The latency layout fills its own (engine/l64_spec.py)."""
+        return self.dp_spec or (bool(self.mtp_k) and self.pd_prefill)
 
     def to_dict(self) -> dict:
         d = asdict(self)
@@ -190,8 +238,10 @@ class EngineConfig:
 
     def prefill_shape(self, chunks) -> tuple[int, int]:
         """Compiled (T, C) of a prefill step whose active groups run `chunks` = [(start, n_tokens)] (shared by the
-        engine and the service scheduler, so the scheduler knows every shape it will launch)."""
-        if self.long_chunk_from:  # AgentX stage 0: two shapes only (see long_chunk_from)
+        engine and the service scheduler, so the scheduler knows every shape it will launch). Plan 10: the prefill-only
+        layout takes the branch below with long_chunk_from 0: the full chunk at every depth, a small bucket for a step
+        whose longest chunk fits one at a context bucket >= small_from_ctx."""
+        if self.long_chunk_from or self.pd_prefill:  # AgentX stage 0: two shapes only (see long_chunk_from)
             nmax = max((n for _, n in chunks), default=1)
             if self.long_prefill([s for s, _ in chunks]):
                 T = self.chunk_rows([s for s, _ in chunks])

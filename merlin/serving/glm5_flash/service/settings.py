@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 PROFILE = "R1"  # the default profile (round 3 onwards); `--profile` picks one of PROFILES (plan 27)
 MODEL_ID = "zai-org/GLM-5.3-Flash"
@@ -156,6 +156,21 @@ class Profile:
     small_from_ctx: int = 32768
     # glm-agentx-uc-c32 plan 2: the prefix cache's host-DRAM tier, GiB per rank (0: off; GLM_HOST_TIER_GB overrides)
     host_tier_gb: float = 0.0
+    # glm-agentx-uc-c32 plan 44: one host-tier budget for every DP group of the replica together, GiB of host DRAM over
+    # all its ranks (`host_pool_bytes`; the LRU then drops the least recently used host entry of any group), with
+    # host_tier_gb each group's cap per rank. None: each group's own host_tier_gb per rank (plan 2's rule).
+    host_pool_gb: float | None = None
+    # glm-agentx-uc-c64 plan 2: GiB of MemAvailable that must stay free with host_pool_gb full. The tier is allocated as
+    # it fills, on a node without swap: without a check a short node starts and runs out mid-run (j26). Two checks, tier
+    # empty at both (`host_memory_check`), and a node without the room stops the start-up there:
+    # - host_reserve_gb: rank 0's, after its device self-test. It includes what the rest of the start-up allocates.
+    # - host_ready_gb (plan 17): the frontend's, when every pool is ready: what the client takes and the floor.
+    # None: no check.
+    host_reserve_gb: float | None = None
+    host_ready_gb: float | None = None
+    # plan 17: one host-tier budget per NUMA node, GiB of host DRAM for the DP groups whose ranks run on it
+    # (`host_node_budget`; host_pool_gb is then their sum). None: nothing bounds a node's share of the pool budget.
+    host_node_gb: float | None = None
     # glm-agentx-c22 plan 5: cross-group prefill coalescing (G, H) of a continuous profile (scheduler.py): while a
     # request decodes, a prefill step waits for >= G DP groups with a pending chunk or a chunk held H decode iterations.
     # H 0: off (the plain prefill / decode alternation).
@@ -168,13 +183,75 @@ class Profile:
     decode_priority: bool = False
     # issue #21: the CP-8 DSA decode site fusion level (EngineConfig.dsa_cp_fuse -> dsa.CP_FUSE; ops/dsa.md "CP decode
     # site fusion"): 0 the unfused site; 2 on the AgentX C1 profiles, whose every verify step is solo (14 one-request
-    # sites per step). It applies to one-request sites on the CP-striped arena only.
+    # sites per step). It applies to one-request sites on the CP-striped arena only. 3 / 4 (glm-agentx-uc-c32 plans
+    # 40 / 53: AGENTX_UC_C32_PD_D / AGENTX_UC_C64_PD_D): the multi-request sites as one NKI program (dsa.cp_site_call
+    # rev 1 / 2).
     dsa_cp_fuse: int = 0
+    # glm-agentx-uc-c32 plan 9 step 3: the verify row buckets whose multi-request sites (spec_n rows per request) also
+    # run level 2 with the indexer scores in the select kernel, at local pool counts >= dsa.CP_FUSE_SCORES_MIN_POOLS
+    # (unfused below); each has startup self-test cases (`selftest.cp_decode_fuse_cases`). Empty: one-request sites
+    # only.
+    dsa_cp_fuse_rows: tuple = ()
+    # glm-agentx-uc-c32 plan 56: the CP decode combine's implementation (EngineConfig.dsa_cp_combine -> dsa.CP_COMBINE,
+    # `dsa.set_cp_combine`; CP-striped arenas only): "xla" the torch ops of `dsa._cp_combine`; "nki" the lse merge, the
+    # fp32 weighting of the partials and the reduce-scatter's layout as ONE NKI program (`dsa_cp_combine_nki`, bitwise
+    # the XLA ops; start-up self-test cases dsa_cp_combine_b<B>_l<level>, `selftest.cp_combine_cases`).
+    dsa_cp_combine: str = "xla"
+    # glm-agentx-uc-c32 plan 56: the (verify rows, context bucket) pairs where "nki" runs the program
+    # (EngineConfig.dsa_cp_combine_buckets -> dsa.CP_COMBINE_BUCKETS): the buckets that passed the CPU compile gate of
+    # the served regions (ops/dsa.md has the rule and the tables); every other bucket keeps the XLA ops. Empty: none.
+    dsa_cp_combine_buckets: tuple = ()
+    # glm-agentx-uc-c64 plan 6 (C32 plan 49): 1 = the verify iteration's LM head passes (the verify's and the k MTP draft
+    # passes') run vocab-parallel over the pool's 32 ranks instead of the TP group's 8 (EngineConfig.lm_head_vp ->
+    # `spec_vp`): the same ids. At MTP k = 1 and 3 on a token arena; startup self-test `selftest_vp.lm_head_vp_cases`.
+    lm_head_vp: int = 0
     # The routed experts' FP8 weight scales (EngineConfig.expert_scales -> `moe.shard_ffn`; /config.expert_scales and
     # /config.dtype report it): "block" = the checkpoint's 128x128 block scales; "channel" = re-encoded once at load to
     # one fp32 scale per output channel (i15-gpu plan 1, the routed_expert_weight_reencoding allowance), run by the
     # per-channel prefill (`moe_fp8_prefill_iprbw`) and decode (`moe_fp8_rows_tkg_m128_pc`) kernels
     expert_scales: str = "block"
+    # glm-agentx-uc-c32 plan 38: the routed decode MoE's item-local down projection at 64 < M <= 128 gathered rows
+    # (EngineConfig.moe_local -> moe.DECODE_LOCAL; `moe_fp8_loc_nki`): "a" = bitwise the M <= 128 body (each work item's
+    # down matmuls and scale-accumulates on its <= 16 rows instead of all M; acc_y's values at the item's rows gathered
+    # first, accumulated in the served order, written back); "" = the M <= 128 body. Startup self-test cases
+    # moe_m<M>_local check it against that body (selftest.py).
+    moe_local: str = ""
+    # glm-agentx-uc-c64 plan 7: the prefill MoE partial at 4096 < M <= 8192 gathered rows (4 DP groups x a 2048-row chunk)
+    # born BF16 by kernel iprbh, as every M > 8192 already is, in place of ipz on an fp32 partial + one cast
+    # (EngineConfig.moe_prefill_m8192_bf16 -> moe.PREFILL_BY_M). One bf16 rounding per expert touch instead of one in all.
+    # Startup self-test cases moe_prefill_m8192_bf16 / _bf16_pad check it against the path it replaces.
+    moe_prefill_m8192_bf16: bool = False
+    # glm-agentx-uc-c32 plan 15: a two-pool P/D deployment (service/pd_router.py): the PROFILES names of its prefill
+    # pool's and its decode pool's engine profiles, each one `world`-rank pool (replicas = 2 pools); () = colocated
+    pd: tuple[str, ...] = ()
+    # plan 15: a pool rank's NUMA placement (pd_roles, Qwen's numa_place convention): pinned to its device's node's CPUs
+    # minus `cpu_exclude` (a cpulist kept free for other host work; "" none), memory preferred there
+    numa_place: bool = False
+    cpu_exclude: str = ""
+    # glm-agentx-uc-c32 plan 41: a P/D decode pool's admission rule (pd_sched.DecodeScheduler `admit`): "fifo" (a queued
+    # request that fits no group's contiguous arena room holds the queue) | "backfill" (EASY backfilling: that request
+    # reserves the group that clears first for it, the requests behind it are seated wherever they fit without moving
+    # that clearance later). Scheduling only: no kernel, shape or launch depends on it.
+    decode_admit: str = "fifo"
+    # plan 15 (plan 19's j57): the dsa_union_t / dsa_union_seg startup self-tests' DEBUG sub-runs (the debug-output
+    # instantiations of the union regions and the torch front's): opt-in diagnostics only, off in every profile (their
+    # graphs crash or return wrong y on some chips, and pin ~4.1 GiB of scratchpad). Off, plan 30's strict check gates
+    # the served region on every profile: the served y against the fp32 reference over the device's own selection,
+    # taken from a front-only selection graph (selftest.union_strict_case, UNION_STRICT_TESTS)
+    union_debug: bool = False
+    # glm-agentx-uc-c64 plan 11: the start-up self-test case of the CP-striped scan prefill with the TP row split and
+    # the fused front (the 32,768 bucket; `selftest_scan_cp`). No kernel, shape or launch depends on it.
+    scan_cp_selftest: bool = False
+    # glm-agentx-uc-c32 plan 42 step 3: a P/D prefill pool's late exchange (worker.serve; LATE_* below); on in the
+    # AgentX P/D prefill profile only (`late_exchange()`)
+    late_exchange: bool = False
+    # glm-agentx-uc-c64 plan 10: a P/D prefill pool's host-tier copies (spills, reloads) run on each rank's helper thread
+    # beside its prefill steps (pd_sched.PrefillScheduler `host_waves`, host_tier.HostTier); off: on the main thread,
+    # before the step (Engine.run_ops). The bytes, the tier and every decision of the prefix cache are the same.
+    host_threads: bool = False
+    # c64 plan 10: the least HBM (GiB) a rank may have free after warm-up: measured and logged on every rank at start-up,
+    # and a pool with a rank below it does not start (worker.check_free_hbm). None: not read.
+    min_free_hbm_gb: float | None = None
 
     def wave_capacity(self, dp: int, rows: int) -> int:
         """Requests that start a replica's wave at once (held adds >= this release it without the quiet window)."""
@@ -308,6 +385,39 @@ PROFILES["AGENTX_UC_C16"] = Profile("AGENTX_UC_C16", 16, spec_rows=(16,), coales
 # AGENTX_UC_C1 (one request): the 8-row verify bucket beside 16, its solo form (spec_solo) and the fused CP decode
 # site (dsa_cp_fuse 2)
 PROFILES["AGENTX_UC_C1"] = Profile("AGENTX_UC_C1", 1, spec_rows=(8, 16), spec_solo=True, dsa_cp_fuse=2, **_AGENTX_UC)
+# glm-agentx-uc-c32 plan 10: the prefill-only replica of an 8P:8D P/D layout of AGENTX_UC_C32 (decode_layout
+# "pd_prefill", EngineConfig.pd_prefill): one 32-rank replica (TP8 x DP4, EP32, the CP-8 arena: the decode replica's
+# rank t holds the same stripe) that prefills every lane's prompts and never decodes: no decode buckets, no MoE decode
+# copy slots (3.19 GB per rank), no verify KDA ring; the MTP layer's caches are filled per chunk (MTP k 3, the decode
+# replica's). Every chunk runs 2048 rows at every depth (j31: 512 / 1024-row steps past 196k cost 203-516 us per row
+# against 122-148 at 2048; their cut was a colocated limit, decode-resident HBM and decode stalls), the 512-row bucket
+# for tails from 131k; each DP group serves its pending prefills shortest-remaining-first (scheduler.py) over 8 request
+# slots; 16 KDA snapshot slots per group. The arena stays at 90 pages until a device probe measures the HBM the layout
+# frees (bench/pd_prefill_probe.py). Workload dependence: the 32 lanes' prefixes on one replica (concurrency 32).
+AGENTX_UC_PD_PREFILL_SLOTS = 9  # 8 request slots per DP group + scratch 0
+AGENTX_UC_PD_PREFILL_KDA_SNAPS = 16
+PROFILES["AGENTX_UC_PD_PREFILL"] = Profile(
+    "AGENTX_UC_PD_PREFILL", 32, (), AGENTX_UC_PD_PREFILL_SLOTS - 1, replicas=1, slots=AGENTX_UC_PD_PREFILL_SLOTS,
+    decode_layout="pd_prefill", spec_rows=(16,), mtp_k=3, cmax=AGENTX_UC_CMAX, chunk=AGENTX_CHUNK,
+    context_buckets=AGENTX_UC_CONTEXT_BUCKETS, spec_context_buckets=AGENTX_UC_SPEC_BUCKETS,
+    arena_tokens=AGENTX_UC_ARENA_TOKENS, arena_cp=AGENTX_UC_ARENA_CP, continuous=True, warmup_stall_s=3600.0,
+    greedy_default=True, kda_snaps=AGENTX_UC_PD_PREFILL_KDA_SNAPS, small_prefill=AGENTX_SMALL_PREFILL,
+    small_from_ctx=AGENTX_SMALL_FROM_CTX, host_tier_gb=AGENTX_UC_HOST_TIER_GB, late_exchange=True)
+# glm-agentx-uc-c32 plan 11: AGENTX_UC_C32_D, the P/D design's decode-only replica (decode_layout "pd_decode"; one
+# 32-rank replica, TP8 x DP4 x EP32 as AGENTX_UC_C32's): up to 8 requests per DP group (slots 9) in the 16 / 24 /
+# 32-row MTP k = 3 verify buckets (routed MoE M 64 / 96 / 128; plan 34: M 96 runs natively on the M 128 kernel's
+# split structure, moe.kernel_rows), over an 8-bucket 131,072-token step verify ladder (a step's cost follows its
+# bucket, not the corpus's deepest context: ~1.4 us per row per 1k tokens of bucket); no KDA snapshot pool and no host
+# tier (prefix reuse lives on the prefill replicas), the 90-page arena. Its warm shapes and startup self-tests are the
+# verify path's only (`warm_shapes`, selftest.pd_decode_case). The bucket ladder is a workload-shape choice (AgentX
+# C32's decoders sit at 131k-1M of context), not a property of the model.
+AGENTX_UC_D_SPEC_ROWS = (16, 24, 32)
+AGENTX_UC_D_SPEC_BUCKETS = tuple(131072 * i for i in range(1, 9))  # 131,072 .. 1,048,576
+AGENTX_UC_D_SLOTS = 9  # 8 request slots per DP group + scratch slot 0
+PROFILES["AGENTX_UC_C32_D"] = Profile(
+    "AGENTX_UC_C32_D", 32, spec_rows=AGENTX_UC_D_SPEC_ROWS, decode_layout="pd_decode", replicas=1,
+    **dict(_AGENTX_UC, rows_per_group=AGENTX_UC_D_SLOTS - 1, slots=AGENTX_UC_D_SLOTS,
+           spec_context_buckets=AGENTX_UC_D_SPEC_BUCKETS, kda_snaps=0, host_tier_gb=0.0))
 
 # Single Trainium2 chip (trn2.3xlarge, 4 LNC2 cores / 96 GB HBM) dev bring-up profile:
 # 1 replica x 4 ranks (tp=2, dp=2, ep=4) exercising real CP-2 striped DSA token arena,
@@ -336,12 +446,186 @@ PROFILES["TRN2_1CHIP"] = Profile(
     host_tier_gb=1.0,
     coalesce=(2, 4),
 )
+# glm-agentx-uc-c32 plan 15 (stage 3, integration B: calibration-005's rung B, pd8_10_11_12_c24): AGENTX_UC_C32 is the
+# 8P:8D deployment (service/pd_router.py). One frontend, two 32-rank pools (TP8 x DP4 x EP32 each): the prefill pool
+# prefills prompt[:L - 2] (the prefix cache, its host tier and the snapshots live there) and streams each request's
+# arena pages, indexer rings and KDA state through host shared memory (pd_xfer.py) to a decode pool group, which
+# verifies the prompt-tail pair in its first MTP iteration (the colocated numerics) and streams every token. Pool cores:
+# pd_roles.PD_CHIPS (P on chips 0-7, D on 8-15); each rank on its device's NUMA node (numa_place).
+# P = plan 10's prefill-only replica with the arena at 156 pages (j40's 2.156 GiB free at 90, its 0.5 GiB margin);
+# D = plan 11's decode-only replica with the verify rows capped at 16 | 24, i.e. 6 requests per DP group.
+# The deployment's own fields stay the colocated replica's (/config's layout; AGENTX_UC_C32_COLO is that replica).
+AGENTX_UC_PD_P_ARENA_PAGES = 156
+AGENTX_UC_PD_D_SEATS = 6
+# glm-agentx-uc-c32 plan 44: P's host tier is ONE budget over the pool's 32 ranks, 512 GiB (the colocated profile's
+# total: 8 GiB per rank x 64 ranks), its LRU over every DP group, each group capped at 32 GiB per rank (Profile
+# host_pool_gb; prefix_cache.py "Pool-wide budget"). With 8 GiB per rank and group (256 GiB for the pool), D1's j95
+# filled three of the four groups ([7.53, 8.48, 8.39, 2.27] GB per rank; 64 drops) while sessions spread unevenly over
+# them, and two idle ~100k-token sessions came back fully cold (TTFT 31.9 s, 50.1 s). The calibration-007 replay of
+# this option on an E2-like arm (plan 41's backfill + E2's decode parts as their frozen step deltas; seed 42 v0-v3 +
+# seeds 43-49, paired against the per-group 8 GiB rule): +1.54 +- 0.40% tok/s/chip (median +1.67%, 8/11 up, none
+# down), host drops 4-80 -> 0-5 per run; on D1's FIFO decode admission it loses (-0.84%: freed prefill becomes decode
+# convoys), so it rides plan 41 and E2's decode parts. GLM_HOST_TIER_GB=8 restores the per-group 8 GiB rule (the pool
+# then never binds). Scheduling only: no kernel, shape or launch depends on it.
+AGENTX_UC_PD_P_HOST_POOL_GB = 512.0
+AGENTX_UC_PD_P_HOST_CAP_GB = 32.0
+PROFILES["AGENTX_UC_C32_PD_P"] = replace(PROFILES["AGENTX_UC_PD_PREFILL"], name="AGENTX_UC_C32_PD_P", numa_place=True,
+                                         arena_tokens=AGENTX_UC_PD_P_ARENA_PAGES * 2048,
+                                         host_tier_gb=AGENTX_UC_PD_P_HOST_CAP_GB,
+                                         host_pool_gb=AGENTX_UC_PD_P_HOST_POOL_GB)
+# glm-agentx-uc-c32 plan 9 step 3: D's 16- and 24-row verify sites (4 / 6 requests x 4 rows) run the fused CP decode
+# site with the indexer scores in the select kernel (level 2) from Pl 8192 (the 262,144 bucket) up; j61: the
+# colocated 16-row step at 1M 75.6 -> 62.6 ms. Only D: the P pool, the C1 profiles and the plain-decode sites stay as
+# they were.
+# glm-agentx-uc-c32 plan 40 step 2: level 3, those sites as ONE NKI program each (dsa_cp_site_nki: the candidates' TP
+# all-gather in the kernel, the request groups pipelined), bitwise level 2; level 0 below Pl 8192 as before.
+AGENTX_UC_PD_D_CP_FUSE = 3
+AGENTX_UC_PD_D_CP_FUSE_ROWS = (16, 24)
+# glm-agentx-uc-c32 plan 41: D's admission backfills (Profile.decode_admit). D1's FIFO (j95) let a ~700k-token turn,
+# which needs 43-44 of a group's 89 free stripes contiguous, hold every request behind it until some group drained such
+# a hole: first-token convoys. The calibration-007 replay of the served rule (sim d_admit "backfill"; seed 42 v0-v3 +
+# seeds 43-49, paired against D1's FIFO): +1.85 +- 0.39% tok/s/chip (median +1.92%, 11/11 up), TTFT p90 14.3 -> 13.1 s,
+# the deep (> 500k) turns' longest decode-queue wait in the window 21.9 -> 12.2 s (medians over the samples).
+AGENTX_UC_PD_D_ADMIT = "backfill"
+# glm-agentx-uc-c32 plan 38: D's 24-row verify (M 96 gathered rows: 4 DP groups x 6 requests x 4 rows; the MTP layer's
+# draft passes too) runs the routed MoE's item-local down projection, form "a" (bitwise the M <= 128 body: startup
+# self-test cases moe_m96_local / moe_m128_local); the 16-row verify (M 64) keeps the served M <= 64 kernel. Only D.
+AGENTX_UC_PD_D_MOE_LOCAL = "a"
+PROFILES["AGENTX_UC_C32_PD_D"] = replace(PROFILES["AGENTX_UC_C32_D"], name="AGENTX_UC_C32_PD_D", numa_place=True,
+                                         spec_rows=(16, 24), rows_per_group=AGENTX_UC_PD_D_SEATS,
+                                         slots=AGENTX_UC_PD_D_SEATS + 1, dsa_cp_fuse=AGENTX_UC_PD_D_CP_FUSE,
+                                         dsa_cp_fuse_rows=AGENTX_UC_PD_D_CP_FUSE_ROWS,
+                                         decode_admit=AGENTX_UC_PD_D_ADMIT, moe_local=AGENTX_UC_PD_D_MOE_LOCAL)
+PROFILES["AGENTX_UC_C32_COLO"] = replace(PROFILES["AGENTX_UC_C32"], name="AGENTX_UC_C32_COLO")
+PROFILES["AGENTX_UC_C32"] = replace(PROFILES["AGENTX_UC_C32"], pd=("AGENTX_UC_C32_PD_P", "AGENTX_UC_C32_PD_D"))
+# glm-agentx-uc-c64 plan 2: C64's own prefill pool, C32's with a larger host tier (C32: 512 GiB, 32 per rank as each
+# group's cap). Simulated at C64
+# (cal-008, 8 paired samples): the 512 GiB tier is full for the whole window; 1,024 GiB +3.14 +- 0.72% tok/s/chip.
+# Scheduling only: no kernel, shape or graph depends on it. (The pool's prefill MoE kernel is its own: plan 7.)
+# Plan 10: its host-tier copies run on the ranks' helper threads (host_threads), and it runs no late exchange (j3: no frame
+# in 7,641 of them).
+# Host memory, plan 17: 1,024 GiB did not fit. j26 (this tier at 1,024) was down to 114 GiB MemAvailable, page cache mostly
+# reclaimed, when the host stopped responding. The test of the full tier (j29, bench/host_tier_full.py) had 1,406 at ready:
+# less 768, what the ranks keep (below) and ~30 for the client, ~585 stays available. Not measured yet with host_buffers.
+# - A budget per NUMA node, half each: DP groups 0-1 run on node 1, 2-3 on node 0, and with the pool budget alone two
+#   groups could hold all of it (j3's split: 57 / 43%). A group's cap is its node's budget.
+# - Each rank also keeps up to HOST_KEEP_GB of freed tier memory (24 GiB on the host); both checks count it. The rest goes
+#   back to the host as entries are dropped (host_buffers.py; before it, a rank stayed at its group's largest share: j29).
+# - Reserves: j26 had 1,300 at rank 0's check and ~1,088 at ready. 400 after the self-test (~212 for the rest of the
+#   start-up, + the ready line's); 200 at ready.
+# The size is the next line alone: the node budgets, the cap, both checks and the device test follow from it.
+AGENTX_UC_C64_PD_P_HOST_POOL_GB = 768.0
+AGENTX_UC_C64_PD_P_HOST_NODE_GB = AGENTX_UC_C64_PD_P_HOST_POOL_GB / 2
+AGENTX_UC_C64_PD_P_HOST_CAP_GB = AGENTX_UC_C64_PD_P_HOST_NODE_GB / 8  # (TP 8: per rank)
+AGENTX_UC_C64_PD_P_HOST_RESERVE_GB = 400.0
+AGENTX_UC_C64_PD_P_HOST_READY_GB = 200.0
+PROFILES["AGENTX_UC_C64_PD_P"] = replace(PROFILES["AGENTX_UC_C32_PD_P"], name="AGENTX_UC_C64_PD_P",
+                                         host_tier_gb=AGENTX_UC_C64_PD_P_HOST_CAP_GB,
+                                         host_pool_gb=AGENTX_UC_C64_PD_P_HOST_POOL_GB,
+                                         host_node_gb=AGENTX_UC_C64_PD_P_HOST_NODE_GB,
+                                         host_reserve_gb=AGENTX_UC_C64_PD_P_HOST_RESERVE_GB,
+                                         host_ready_gb=AGENTX_UC_C64_PD_P_HOST_READY_GB,
+                                         moe_prefill_m8192_bf16=True,  # plan 7
+                                         scan_cp_selftest=True,  # plan 11
+                                         host_threads=True, late_exchange=False, min_free_hbm_gb=0.5)  # plan 10
+# glm-agentx-uc-c64 plan 5: C64's decode pool = C32's (AGENTX_UC_C32_PD_D) with its CP decode sites at level 4 (C32
+# plan 53: dsa_cp_site_r2_nki.cp_site_cc_r2_tkg, level 3's program re-pipelined; o bitwise level 3's, start-up self-test
+# cases dsa_cp_site_r2_b<B>_<C>) and the combine behind them as one NKI program (C32 plan 56:
+# dsa_cp_combine_nki.cp_combine_tkg; bitwise the XLA ops, cases dsa_cp_combine_b<B>_l<level>). The combine runs only at
+# the (verify rows, context bucket) pairs that passed the CPU compile gate of the served regions (no NCC code, no
+# kernel spill, perf-sim's verify iteration not slower than the XLA ops'); the others keep the XLA ops (ops/dsa.md).
+# Plan 6: + the vocab-parallel LM head (Profile.lm_head_vp; the same ids).
+AGENTX_UC_C64_PD_D_CP_FUSE = 4
+AGENTX_UC_C64_PD_D_CP_COMBINE_BUCKETS = ((16, 131072), (16, 262144), (16, 393216), (16, 524288),
+                                         (16, 655360), (16, 917504), (16, 1048576),
+                                         (24, 131072), (24, 393216), (24, 524288), (24, 655360),
+                                         (24, 786432), (24, 917504), (24, 1048576))
+PROFILES["AGENTX_UC_C64_PD_D"] = replace(PROFILES["AGENTX_UC_C32_PD_D"], name="AGENTX_UC_C64_PD_D",
+                                         dsa_cp_fuse=AGENTX_UC_C64_PD_D_CP_FUSE, dsa_cp_combine="nki",
+                                         dsa_cp_combine_buckets=AGENTX_UC_C64_PD_D_CP_COMBINE_BUCKETS,
+                                         lm_head_vp=1)  # plan 6
+# glm-agentx-uc-c64: AGENTX_UC_C32's deployment at bench_concurrency 64, on a prefill and a decode pool of its own (each
+# C32's layout and warm shapes). The pools seat 32 prefills (8 per DP group) and 24 decodes (6 per DP group); the other
+# lanes' requests wait in the pools' queues, which have no timeout. MTP k 3: more tok/s per user than AGENTX_UC_C64_K1 and
+# AGENTX_UC_C64 below, fewer tok/s per chip (simulated, plans 13 and 14).
+PROFILES["AGENTX_UC_C64_K3"] = replace(PROFILES["AGENTX_UC_C32"], name="AGENTX_UC_C64_K3", concurrency=64,
+                                       pd=("AGENTX_UC_C64_PD_P", "AGENTX_UC_C64_PD_D"))
+# AGENTX_UC_C64_K1 (plans 1 and 13; the task's profile before plan 14): AGENTX_UC_C64_K3 at MTP k 1, 12 decode seats per DP
+# group (48 for the pool) in the same 16 / 24 verify rows (8 / 12 requests of 2 rows; the same M 64 / 96 routed MoE).
+# Both pools are AGENTX_UC_C64_K3's own (`replace`), so whatever its pools gain is theirs too (plan 2's host tier and its
+# reserve, plan 6's lm_head_vp, plan 7's prefill MoE); the fields below are k 1's.
+# - The pools' k must agree (pd_router), and GLM_MTP is one value per deployment (`apply_profile_mtp`).
+# - D's arena: 150 pages per rank (j5: 1.438 GiB free with it, at site level 2, without import traffic). A
+#   rank with less than 0.5 GiB free after warm-up stops the start (plan 10's probe; the hand-off staging is allocated).
+# - The NKI combine: at every (rows, bucket): each passed the compile gate on k 1's own regions (no NCC code, no kernel
+#   spill, perf-sim over the verify iteration not slower than with the XLA combine; ops/dsa.md has the table).
+# - P's host tier: AGENTX_UC_C64_PD_P's (plan 17).
+AGENTX_UC_C64_K1_SEATS = 12
+AGENTX_UC_C64_K1_ARENA_PAGES = 150
+AGENTX_UC_C64_K1_CP_COMBINE_BUCKETS = tuple((B, 131072 * i) for B in (16, 24) for i in range(1, 9))
+K1_PROFILES = ("AGENTX_UC_C64_K1", "AGENTX_UC_C64_K1_PD_P", "AGENTX_UC_C64_K1_PD_D")
+PROFILES[K1_PROFILES[1]] = replace(PROFILES[PROFILES["AGENTX_UC_C64_K3"].pd[0]], name=K1_PROFILES[1], mtp_k=1)
+PROFILES[K1_PROFILES[2]] = replace(PROFILES[PROFILES["AGENTX_UC_C64_K3"].pd[1]], name=K1_PROFILES[2], mtp_k=1,
+                                   rows_per_group=AGENTX_UC_C64_K1_SEATS, slots=AGENTX_UC_C64_K1_SEATS + 1,
+                                   arena_tokens=AGENTX_UC_C64_K1_ARENA_PAGES * 2048,
+                                   dsa_cp_combine_buckets=AGENTX_UC_C64_K1_CP_COMBINE_BUCKETS, min_free_hbm_gb=0.5)
+PROFILES[K1_PROFILES[0]] = replace(PROFILES["AGENTX_UC_C64_K3"], name=K1_PROFILES[0], mtp_k=1, pd=K1_PROFILES[1:])
+# AGENTX_UC_C64, the profile the task serves (plan 14): AGENTX_UC_C64_K3 at MTP k 2 (3 verify rows per request), 8 decode
+# seats per DP group (32 for the pool) in 24 verify rows. As at k 1, both pools are AGENTX_UC_C64_K3's own; the fields
+# below are k 2's.
+# - 24 rows only: 16 is not a multiple of 3 rows, and 12 rows do not fit the first region (it reduce-scatters the verify
+#   rows over TP 8). Fewer live requests run the 24-row iteration with dead rows.
+# - D's arena: 130 pages per rank (k 1's 150 hold 12 seats). KDA slots: 9 + 8 x 2 = 25, as at k 1 and k 3.
+# - The NKI combine: at every bucket (each passed the compile gate on k 2's own regions: ops/dsa.md).
+AGENTX_UC_C64_K2_SEATS = 8
+AGENTX_UC_C64_K2_ARENA_PAGES = 130
+AGENTX_UC_C64_K2_CP_COMBINE_BUCKETS = tuple((24, 131072 * i) for i in range(1, 9))
+K2_PROFILES = ("AGENTX_UC_C64", "AGENTX_UC_C64_K2_PD_P", "AGENTX_UC_C64_K2_PD_D")
+PROFILES[K2_PROFILES[1]] = replace(PROFILES[K1_PROFILES[1]], name=K2_PROFILES[1], mtp_k=2)
+PROFILES[K2_PROFILES[2]] = replace(PROFILES[PROFILES["AGENTX_UC_C64_K3"].pd[1]], name=K2_PROFILES[2], mtp_k=2,
+                                   spec_rows=(24,), dsa_cp_fuse_rows=(24,), rows_per_group=AGENTX_UC_C64_K2_SEATS,
+                                   slots=AGENTX_UC_C64_K2_SEATS + 1,
+                                   arena_tokens=AGENTX_UC_C64_K2_ARENA_PAGES * 2048,
+                                   dsa_cp_combine_buckets=AGENTX_UC_C64_K2_CP_COMBINE_BUCKETS, min_free_hbm_gb=0.5)
+PROFILES[K2_PROFILES[0]] = replace(PROFILES["AGENTX_UC_C64_K3"], name=K2_PROFILES[0], mtp_k=2, pd=K2_PROFILES[1:])
+PD_ROLES = ("prefill", "decode")  # the pools of a Profile.pd deployment, in order (pool k on the k-th 32 cores' chips)
 PROFILE_ENV = "GLM_PROFILE"  # set by the frontend from `--profile` for its rank processes
 
 
 def profile(name: str | None = None) -> Profile:
     """The named profile, else this process's (GLM_PROFILE, set by the frontend; default R1)."""
     return PROFILES[name or os.environ.get(PROFILE_ENV) or PROFILE]
+
+
+# glm-agentx-uc-c32 plan 42 step 3: the P/D prefill pool's late exchange (worker.serve, worker.Leader.late_events). A
+# busy leader reads its link once per step, right after the launch, and the frames it gets are applied after that
+# step's collect: a frame arriving during step n waits for step n + 1's exchange and is planned into step n + 2. Every
+# rank of the prefill pool runs a second exchange before collect (the branch: the pool's role and profile and a step
+# in flight, the same on every rank); the leader times it at launch + LATE_FRAC x the running-average step time of the
+# step's key (its shape and whether it runs prefix-cache ops), so a frame that arrived before then is applied after
+# step n. Fail-safe (the late exchange delays collect only if it outlasts the device step), all on the leader:
+# - no wait and an empty batch while the key has fewer than LATE_MIN_STEPS steps or averages under LATE_FLOOR_MS:
+#   250 ms, under j95's shortest served prefill step (512 x 131072, 311.6 ms warm; the 14 shapes run 311.6-1,262.3 ms)
+#   with 20% to spare; its 25% window still carries 0.92 MB at LATE_NS_PER_BYTE, above the corpus's mean add (219k
+#   tokens, ~0.68 MB), and the CPU stub's default 40 ms steps never run it;
+# - the read at LATE_FRAC x the shorter of the average and the key's shortest recent step (`lo`, of the last 16);
+# - the link's pending bytes taken only if LATE_COST_MS + LATE_NS_PER_BYTE each (the leader's read and decode, the
+#   broadcast, every rank's decode) ends LATE_GUARD_MS before launch + lo, and no byte that arrives after that check;
+#   otherwise they wait for the next step's exchange, as without the late exchange.
+# CPU calibration (task image, 4 capped cores; gloo exchanges of 2-8 ranks): an empty exchange 0.3-0.6 ms (p50), a
+# frame 18-21 ns/B at 2 ranks, 20-24 at 4, 26-28 at 8 (worst sample 32): LATE_NS_PER_BYTE is twice the 32-rank estimate.
+LATE_FRAC = 0.75
+LATE_MIN_STEPS = 3  # a key's steps before its late exchange runs (its shortest step is then not a lone sample)
+LATE_FLOOR_MS = 250.0
+LATE_GUARD_MS = 5.0
+LATE_COST_MS = 2.0
+LATE_NS_PER_BYTE = 60.0
+LATE_HELD_MS = 1.0  # collect waiting less than this after a late exchange: the device step had ended (link.late.held)
+
+
+def late_exchange(prof: Profile | None = None) -> bool:
+    """Plan 42 step 3: whether this profile's prefill pool runs the late exchange (Profile.late_exchange)."""
+    return bool((prof or profile()).late_exchange)
 
 
 # Decode-protected waves: queued requests wait for an empty replica; a full wave (enough requests to fill every DP
@@ -367,7 +651,7 @@ DECODE_PIPELINE = os.environ.get("GLM_DECODE_PIPELINE", "1") != "0"
 # c16-mtp plan 1: GLM_MTP=<k> (0: the plain engine; 1, the default: k = 1; 3: the k = 3 verify, chains of 4 rows,
 # c8-mtp plan 1's KDA chain kernel and chained drafts)
 MTP_K = int(os.environ.get("GLM_MTP", "") or "1")
-assert MTP_K in (0, 1, 3), ("GLM_MTP: 0, 1 or 3", MTP_K)
+assert MTP_K in (0, 1, 2, 3), ("GLM_MTP: 0, 1, 2 or 3", MTP_K)
 
 
 def apply_profile_mtp(name: str) -> int:
@@ -377,7 +661,7 @@ def apply_profile_mtp(name: str) -> int:
     if not os.environ.get("GLM_MTP", ""):
         os.environ["GLM_MTP"] = str(PROFILES[name].mtp_k)
     MTP_K = int(os.environ["GLM_MTP"])
-    assert MTP_K in (0, 1, 3), ("GLM_MTP: 0, 1 or 3", MTP_K)
+    assert MTP_K in (0, 1, 2, 3), ("GLM_MTP: 0, 1, 2 or 3", MTP_K)
     return MTP_K
 MTP_ACCEPT = os.environ.get("GLM_MTP_ACCEPT", "") or "real"
 MTP_AL_TABLE_DEFAULT = {"1": 1.86, "2": 2.52, "3": 3.0, "4": 3.35, "5": 3.6, "6": 3.79, "7": 3.93, "8": 3.99}
@@ -513,10 +797,17 @@ def prefix_config(ecfg, prof: Profile | None = None) -> dict | None:
     n = int(getattr(ecfg, "kda_snaps", 0) or 0)
     if not n:
         return None
-    return {"snaps": n, "copy": os.environ.get("GLM_PREFIX_COPY", "1") != "0",
-            "snapshots": os.environ.get("GLM_NO_SNAPSHOT", "") != "1",  # (diagnostics: no snapshot is ever taken)
-            "align": int(os.environ.get("GLM_SNAP_ALIGN", str(SNAP_ALIGN_DEFAULT))),
-            "host_bytes": host_tier_bytes(prof)}
+    cfg = {"snaps": n, "copy": os.environ.get("GLM_PREFIX_COPY", "1") != "0",
+           "snapshots": os.environ.get("GLM_NO_SNAPSHOT", "") != "1",  # (diagnostics: no snapshot is ever taken)
+           "align": int(os.environ.get("GLM_SNAP_ALIGN", str(SNAP_ALIGN_DEFAULT))),
+           "host_bytes": host_tier_bytes(prof)}
+    pool = host_pool_bytes(ecfg, prof)
+    if pool is not None:  # plan 44 (only on a profile with host_pool_gb: every other profile's config is unchanged)
+        cfg["host_pool_bytes"] = pool
+    node = host_node_budget(ecfg, prof)
+    if node is not None:  # c64 plan 17 (only on a profile with host_node_gb)
+        cfg["host_node_bytes"], cfg["host_nodes"] = node
+    return cfg
 
 
 def host_tier_bytes(prof: Profile | None = None) -> int:
@@ -526,6 +817,76 @@ def host_tier_bytes(prof: Profile | None = None) -> int:
     if not kda_snaps(prof):
         return 0
     return int(float(os.environ.get("GLM_HOST_TIER_GB", str(prof.host_tier_gb))) * 2 ** 30)
+
+
+def host_pool_bytes(ecfg, prof: Profile | None = None) -> int | None:
+    """Plan 44: the prefix cache's pool-wide host budget (PrefixCache host_pool_bytes; None: off): the profile's
+    host_pool_gb of host DRAM over the replica's ranks, in the cache's unit (bytes per rank of a DP group, summed over
+    the groups), i.e. divided by the ranks of one scheduler group (ecfg.world // ecfg.pgroups: 8 on a TP8 x DP4 pool,
+    512 GiB -> 64 GiB). Only with a host tier."""
+    prof = prof or profile()
+    if prof.host_pool_gb is None or not host_tier_bytes(prof):
+        return None
+    return int(float(prof.host_pool_gb) * 2 ** 30) // (int(ecfg.world) // int(ecfg.pgroups))
+
+
+def host_node_budget(ecfg, prof: Profile | None = None) -> tuple[int, tuple[int, ...]] | None:
+    """glm-agentx-uc-c64 plan 17: (the prefix cache's budget per NUMA node in the cache's unit, each DP group's node), None:
+    off. The nodes are the P/D layout's table (pd_roles.group_node), the same on every rank; off that layout (the CPU
+    stub's small pools) a node budget has no meaning and only the pool's applies."""
+    prof = prof or profile()
+    if prof.host_node_gb is None or host_pool_bytes(ecfg, prof) is None:
+        return None
+    from . import pd_roles
+
+    tp = int(ecfg.world) // int(ecfg.pgroups)
+    nodes = tuple(pd_roles.group_node("prefill", g, int(ecfg.world), tp) for g in range(int(ecfg.pgroups)))
+    if None in nodes:
+        return None
+    return int(float(prof.host_node_gb) * 2 ** 30) // tp, nodes
+
+
+def mem_available_bytes(path: str = "/proc/meminfo") -> int:
+    """The node's MemAvailable in bytes."""
+    with open(path) as f:
+        for line in f:
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) * 1024
+    raise RuntimeError(f"no MemAvailable in {path}")
+
+
+HOST_KEEP_GB = 0.75  # plan 17: GiB of freed host-tier memory a prefill rank keeps for reuse (host_buffers.HostBuffers)
+HOST_NODE_SHARE = 0.375  # plan 17: a NUMA node must keep this share of a whole-host line (half would leave no slack)
+
+
+def host_memory_check(prof: Profile, available: int, nodes: dict | None = None, ready: bool = False) -> str | None:
+    """glm-agentx-uc-c64 plans 2 and 17: the start-up host-memory line of a profile with host_reserve_gb (None: not
+    checked). `available` (MemAvailable in bytes, the tier still empty) must hold host_pool_gb and what the ranks keep of
+    freed tier memory (HOST_KEEP_GB each, with host_threads), and leave the reserve:
+    host_reserve_gb, or host_ready_gb for the check of the ready service. With host_node_gb, each node of `nodes` ({node:
+    available bytes}, host_memory.node_available) must hold it and leave HOST_NODE_SHARE of the reserve. Returns the line
+    to log; raises RuntimeError with the largest budget that passes otherwise."""
+    reserve = prof.host_ready_gb if ready else prof.host_reserve_gb
+    if reserve is None or prof.host_pool_gb is None or not host_tier_bytes(prof):
+        return None
+    from .pd_roles import POOL_WORLD
+
+    kept = HOST_KEEP_GB * POOL_WORLD if prof.host_threads else 0.0  # (half of it on each node)
+    room = available / 2 ** 30 - reserve - kept
+    text = (f"host memory{' at ready' if ready else ''}: MemAvailable {available / 2 ** 30:.0f} GiB - reserve "
+            f"{reserve:.0f} - {kept:.0f} kept for reuse = {room:.0f} GiB for the {prof.host_pool_gb:.0f} GiB host prefix tier of {prof.name}")
+    if room < prof.host_pool_gb:
+        raise RuntimeError(f"{text}: too little; the largest host_pool_gb that passes on this node now is "
+                           f"{max(0, int(room))}")
+    if prof.host_node_gb is not None and nodes:
+        keep = HOST_NODE_SHARE * reserve + kept / 2
+        rooms = {n: v / 2 ** 30 - keep for n, v in sorted(nodes.items())}
+        text += "; " + ", ".join(f"node {n}: {v / 2 ** 30:.0f} - {keep:.0f} = {rooms[n]:.0f} GiB for "
+                                 f"{prof.host_node_gb:.0f}" for n, v in sorted(nodes.items()))
+        if min(rooms.values()) < prof.host_node_gb:
+            raise RuntimeError(f"{text}: too little on a NUMA node; the largest host_node_gb that passes on this node now "
+                               f"is {max(0, int(min(rooms.values())))}")
+    return text
 
 
 def small_prefill(prof: Profile | None = None) -> tuple[int, ...]:
@@ -548,6 +909,10 @@ def engine_config(world: int | None = None, tp: int | None = None, prof: Profile
     if prof.decode_layout == "l64":  # (the CPU stub runs it on its own "dp" layout)
         l64 = dict(slots=SLOTS) if stub_enabled() else l64_config(prof)
         w = l64.pop("world", w)
+    elif prof.decode_layout == "pd_prefill":  # plan 10: the prefill-only replica (the CPU stub runs it too)
+        l64 = dict(decode_layout="pd_prefill")
+    if prof.decode_layout == "pd_decode":  # plan 11: the decode-only replica (its own layout name, "dp" decode)
+        l64["decode_layout"] = "pd_decode"
     return EngineConfig(world=world or w, tp=tp or t, layers=None, slots=l64.pop("slots", prof.slots), cmax=prof.cmax,
                         prefill_buckets=((prof.huge_chunk,) if prof.huge_chunk else ())
                         + ((prof.long_chunk,) if prof.long_chunk else ()) + (prof.chunk,),
@@ -560,8 +925,17 @@ def engine_config(world: int | None = None, tp: int | None = None, prof: Profile
                         arena_tokens=prof.arena_tokens,
                         arena_cp=prof.arena_cp if prof.arena_tokens else 1,  # the profile's stripe width
                         dsa_cp_fuse=prof.dsa_cp_fuse if prof.arena_tokens and prof.arena_cp > 1 else 0,
+                        dsa_cp_fuse_rows=tuple(prof.dsa_cp_fuse_rows) if prof.arena_tokens and prof.arena_cp > 1
+                        and prof.dsa_cp_fuse >= 2 and (MTP_K == 3 or MTP_K == prof.mtp_k in (1, 2)) else (),  # plan 9
+                        # plan 56: the NKI combine at its gated buckets (C64_PD_D: "nki"; CP-striped arenas only)
+                        dsa_cp_combine=prof.dsa_cp_combine if prof.arena_tokens and prof.arena_cp > 1 else "xla",
+                        dsa_cp_combine_buckets=tuple((int(B), int(C)) for B, C in prof.dsa_cp_combine_buckets)
+                        if prof.arena_tokens and prof.arena_cp > 1 else (),
+                        lm_head_vp=int(prof.lm_head_vp) if prof.arena_tokens and MTP_K in (1, 2, 3) else 0,  # plan 6
                         kda_snaps=kda_snaps(prof), small_prefill=small_prefill(prof),
-                        small_from_ctx=prof.small_from_ctx, expert_scales=prof.expert_scales, **l64)
+                        small_from_ctx=prof.small_from_ctx, expert_scales=prof.expert_scales,
+                        moe_prefill_m8192_bf16=prof.moe_prefill_m8192_bf16,
+                        moe_local=prof.moe_local, **l64)  # plan 38: the item-local decode MoE (PD_D: "a")
 
 
 def dtype(prof: Profile | None = None) -> str:
@@ -576,6 +950,9 @@ def warm_shapes(ecfg, chunk: int | None = None) -> list[tuple[str, int, int]]:
     ecfg holds only the buckets it can launch). Plan 7: a decode shape's step is the
     engine's decode block regions (engine.DECODE_BLOCKS): its first warm-up step compiles the KKK block (per row bucket)
     and the DKKK and DK blocks (per row and context bucket); the shapes themselves are unchanged."""
+    if getattr(ecfg, "pd_decode", False):  # plan 11: the decode-only replica launches verify iterations only (no
+        # prefill, no plain decode): every (rows, bucket), the deepest bucket first (largest transients load first)
+        return [("spec", B, C) for B in ecfg.spec_rows for C in sorted(ecfg.spec_buckets, reverse=True)]
     chunk = chunk or ecfg.prefill_buckets[-1]
     out = []
     if getattr(ecfg, "long_chunk_from", 0):  # AgentX stage 0: full chunks below long_chunk_from, the small chunk at
@@ -606,6 +983,6 @@ def warm_shapes(ecfg, chunk: int | None = None) -> list[tuple[str, int, int]]:
             out += [("spec", Bs, C, "solo") for C in (sorted(ecfg.spec_buckets, reverse=True)
                                                       if getattr(ecfg, "arena_tokens", 0) else ecfg.spec_buckets)]
         out += [("decode", B, ecfg.decode_shape(B, chunk)[1]) for B in ecfg.decode_buckets]
-    else:
+    elif not getattr(ecfg, "pd_prefill", False):  # (plan 10: the prefill-only replica launches no decode shape)
         out += [("decode", B, C) for B in ecfg.decode_buckets for C in ecfg.context_buckets]
     return out

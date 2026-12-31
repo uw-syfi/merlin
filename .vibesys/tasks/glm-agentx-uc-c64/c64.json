@@ -1,0 +1,43 @@
+{
+ "benchmark_duration_s": 3600,
+ "timeout_seconds": 14400,
+ "p90_objective": "agentx_uc_c64_p90_intvty",
+ "usd_per_chip_hour": 0.58,
+ "h200_frontier": {
+  "source": "docs/assets/glm5_flash_pareto.svg, AgentX panel (SemiAnalysis InferenceX, 8x H200, SGLang): [P90 tok/s/user, M tokens per USD]",
+  "points": [
+   [
+    61.5,
+    56.3
+   ],
+   [
+    78.8,
+    52.8
+   ],
+   [
+    92.4,
+    44.1
+   ],
+   [
+    115.2,
+    27.5
+   ],
+   [
+    147.9,
+    23.6
+   ],
+   [
+    168.3,
+    18.8
+   ],
+   [
+    234.7,
+    10.7
+   ],
+   [
+    242.1,
+    7.2
+   ]
+  ]
+ }
+}

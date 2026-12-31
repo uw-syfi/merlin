@@ -226,6 +226,8 @@ class SchedStats:
     defer_steps: int = 0  # glm-agentx-c1-p90 plan 3: decode iterations run while a prefill was deferred
     defer_cap_hits: int = 0  # deferral spells that reached the cap (the alternation resumed)
     xhalf_steps: int = 0  # prefill steps that ran a cross-half wavefront pair (module docstring)
+    # glm-agentx-uc-c32 plan 41: a P/D decode pool's admission telemetry (pd_sched.DecodeScheduler; empty elsewhere)
+    admit: dict = field(default_factory=dict)
 
 
 def rows_key(shape: tuple):
@@ -280,6 +282,10 @@ class ReplicaScheduler:
         slot_end = ecfg.slots if spec is None else min(ecfg.slots, max(ecfg.spec_rows) // (ecfg.mtp_k + 1) + 1)
         self.free: list[list[int]] = [list(range(1, slot_end)) for _ in range(self.dp)]
         self.rr = [0] * self.dp
+        # glm-agentx-uc-c32 plan 10: the prefill-only layout (EngineConfig.pd_prefill) picks each group's chunk
+        # shortest-remaining-first (`_pick`), and nothing decodes there: no decode step is ever planned (a request
+        # whose prefill is done waits in its slot for the hand-off to the decode replica)
+        self.pd_prefill = bool(getattr(ecfg, "pd_prefill", False))
         self.waiting: deque[Seq] = deque()
         self.by_rid: dict[int, Seq] = {}
         self.wave_ft_steps = 0  # decode steps of the current wave that emitted a first token
@@ -308,7 +314,10 @@ class ReplicaScheduler:
                                      page_bytes=int(prefix.get("page_bytes", 0)),
                                      snap_bytes=int(prefix.get("snap_bytes", 0)),
                                      xmove=bool(prefix.get("xmove", False)),  # (issue 19: sim-only)
-                                     memo=bool(prefix.get("memo", True)))  # (issue 14: default on)
+                                     memo=bool(prefix.get("memo", True)),  # (issue 14: default on)
+                                     host_pool_bytes=prefix.get("host_pool_bytes"),  # (plan 44: None, off)
+                                     host_node_bytes=prefix.get("host_node_bytes"),  # (c64 plan 17: None, off)
+                                     host_nodes=prefix.get("host_nodes", ()))
             self.space = self.cache.free  # (the cache owns the free lists)
             self.take_snapshots = bool(prefix.get("snapshots", True))
         self.syn = None
@@ -357,7 +366,7 @@ class ReplicaScheduler:
                 s.salt = ev[6] if len(ev) > 6 else None
                 s.place = ev[7] if len(ev) > 7 else None  # (debug, GLM_DEBUG_PLACE: the DP group it must run in)
                 s.pre = len(s.prompt) - 1 if len(s.prompt) >= 2 else len(s.prompt)
-                if self.spec is not None and len(s.prompt) >= 3:  # gpu-mtp plan 4 stage 3c: the prompt-tail pair
+                if self._tail_pair(s):  # gpu-mtp plan 4 stage 3c: the prompt-tail pair
                     s.pre, s.tail = len(s.prompt) - 2, True
                 self.by_rid[rid] = s
                 self.waiting.append(s)
@@ -366,6 +375,12 @@ class ReplicaScheduler:
                 self._cancel(ev[1])
         self._admit()
         return freed
+
+    def _tail_pair(self, s: Seq) -> bool:
+        """gpu-mtp plan 4 stage 3c: s prefills prompt[:L - 2] and its first MTP iteration verifies the prompt-tail
+        pair (MTP iterations, L >= 3). glm-agentx-uc-c32 plan 15: the P/D pools' schedulers decide it from the
+        deployment's MTP (pd_sched.py: the prefill pool runs no iteration, the decode pool's first one is the pair)."""
+        return self.spec is not None and len(s.prompt) >= 3
 
     def _cancel(self, rid: int) -> None:
         s = self.by_rid.pop(rid, None)
@@ -433,8 +448,7 @@ class ReplicaScheduler:
             s.pos = s.cached = d.r
             S = safe_point(s.safe, s.pre, self.cache.align)
             s.snap_at = S if S > d.r and self.take_snapshots else 0
-            for op in d.ops:  # the restore's KDA slot: the request's own (its prefill writes KDA slot j 0)
-                self.ops[g].append(op if op[0] not in ("restore", "fill_snap", "ximport_snap") else (op[0], op[1], self.e.kslot(s.slot, 0)))
+            self._admit_ops(s, d.ops)
             self.groups[g].append(s)
             self.admit_log.append((s.rid, s.cached, g))
             if self.on_admit is not None:
@@ -444,6 +458,12 @@ class ReplicaScheduler:
         if placed:
             self.stats.waves += 1
             self.stats.wave_rows_total += placed
+
+    def _admit_ops(self, s: Seq, ops: list) -> None:
+        """Queue an admission's own ops (the restore's KDA slot: the request's own, its prefill writes KDA slot j 0)."""
+        for op in ops:
+            self.ops[s.group].append(op if op[0] not in ("restore", "fill_snap", "ximport_snap") else
+                                     (op[0], op[1], self.e.kslot(s.slot, 0)))
 
     def _cache_ops(self) -> None:
         """Plan 2 (host tier): the ops the cache queued while dropping entries (spills, host frees), in order."""
@@ -468,12 +488,17 @@ class ReplicaScheduler:
         return None
 
     def _take(self, g: int, base: int, need: int) -> None:
+        """Take [base, base + need) of group g's arena: the start of a free range (first fit) or a part inside one
+        (plan 41: the decode-only admission's placement at the top of a free range)."""
         for i, (lo, hi) in enumerate(self.space[g]):
             if lo == base:
                 if hi - lo == need:
                     del self.space[g][i]
                 else:
                     self.space[g][i][0] = lo + need
+                return
+            if lo < base and base + need <= hi:
+                self.space[g][i:i + 1] = [[lo, base]] + ([[base + need, hi]] if base + need < hi else [])
                 return
         raise AssertionError((g, base, need, self.space[g]))
 
@@ -508,11 +533,25 @@ class ReplicaScheduler:
     def prefill_pending(self) -> bool:
         """An admitted request has a chunk to prefill that may run now (the worker stops pipelining decode:
         alternation); plan 5: False while the coalescing hold keeps every pending chunk back."""
-        pre = [[s for s in grp if s.pos < s.pre] for grp in self.groups]
+        pre = [self._pending(grp) for grp in self.groups]
         return any(pre) and not self._hold(pre, self._decoding())
 
+    def _pending(self, grp: list) -> list:
+        """The admitted requests of one group with a chunk that may run now (glm-agentx-uc-c64 plan 10: the prefill pool's
+        scheduler leaves out a request whose host-tier reload has not landed)."""
+        return [s for s in grp if s.pos < s.pre]
+
     def _decoding(self) -> bool:
-        return self.continuous and any(s.pos >= s.pre and not s.done for grp in self.groups for s in grp)
+        return self.continuous and not self.pd_prefill and any(s.pos >= s.pre and not s.done for grp in self.groups
+                                                               for s in grp)
+
+    def _pick(self, g: int, pending: list) -> Seq:
+        """The request whose chunk DP group g runs next among its pending prefills (admission order): round-robin
+        (`rr`), or on the prefill-only layout (plan 10) the shortest remaining prefill, ties to the earliest admitted.
+        A pure function of scheduler state (every rank plans the same step)."""
+        if self.pd_prefill:
+            return min(pending, key=lambda s: s.pre - s.pos)
+        return pending[self.rr[g] % len(pending)]
 
     def _hold(self, pre, decoding: bool) -> bool:
         """Plan 5: keep the pending chunks `pre` (per group) back for now: some request decodes, fewer than co_groups
@@ -617,13 +656,13 @@ class ReplicaScheduler:
         return self._take_ops(self._plan())
 
     def _plan(self) -> Plan | None:
-        pre = [[s for s in grp if s.pos < s.pre] for grp in self.groups]
+        pre = [self._pending(grp) for grp in self.groups]
         decoding = self._decoding()
         hold = self._hold(pre, decoding)  # plan 5: decode on while the pending chunks are held for coalescing
         if any(pre) and not (decoding and self.last_kind == "prefill") and not hold and not self.deferring():
             seqs, items = [], []
             # AgentX stage 0: a step with a chunk past EngineConfig.long_chunk_from runs the small chunk in every group
-            heads = [pre[g][self.rr[g] % len(pre[g])] for g in range(self.dp) if pre[g]]
+            heads = [self._pick(g, pre[g]) for g in range(self.dp) if pre[g]]
             step = self.e.chunk_rows([s.pos for s in heads]) if (getattr(self.e, "long_chunk_from", 0)
                                                                  and self.e.long_prefill([s.pos for s in heads])) \
                 else self.chunk
@@ -632,7 +671,7 @@ class ReplicaScheduler:
                     seqs.append(None)
                     items.append(None)
                     continue
-                s = pre[g][self.rr[g] % len(pre[g])]
+                s = self._pick(g, pre[g])
                 n = min(step, s.pre - s.pos)
                 if s.pos < s.snap_at < s.pos + n:  # AgentX stage 1: a chunk ends at the snapshot position
                     n = s.snap_at - s.pos
@@ -645,6 +684,8 @@ class ReplicaScheduler:
             plan = Plan("prefill", seqs, items, ("prefill",) + self.e.prefill_shape([(it.start, len(it.ids)) for it in act]),
                         need_ids=any(s is not None and s.pre == len(s.prompt) and s.pos + len(it.ids) == s.pre
                                      for s, it in zip(seqs, items)))
+        elif self.pd_prefill:  # plan 10: no decode step on the prefill-only layout
+            return None
         elif self.n_admitted() and self.spec is not None:
             plan = self._plan_spec(None)
         elif self.n_admitted():

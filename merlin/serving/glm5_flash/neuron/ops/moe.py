@@ -910,7 +910,7 @@ KERNEL_PROGS = 2  # LNC2 programs: w_gu_sc holds each program's gate|up scale co
 ITEM_ROWS = 16  # routed rows of one expert per work item (Tb; an expert with more rows gets more items)
 
 
-def _make_fp8_active_kernel(r4: bool = False, pc: bool = False, m128: bool = False):
+def _make_fp8_active_kernel(r4: bool = False, pc: bool = False, m128: bool = False, loc: str = ""):
     try:
         import nki
         from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
@@ -919,6 +919,8 @@ def _make_fp8_active_kernel(r4: bool = False, pc: bool = False, m128: bool = Fal
             from .moe_fp8_r4_nki import moe_fp8_rows_tkg_r4 as kernel
         elif pc:  # gpu-mtp plan 4: per-output-channel experts, M <= 128 (i15-gpu plan 1's pc path + plan 12's splits)
             from .moe_fp8_m128_nki import moe_fp8_rows_tkg_m128_pc as kernel
+        elif loc:  # glm-agentx-uc-c32 plan 38: the item-local down projection at 64 < M <= 128 (bitwise form "a")
+            from .moe_fp8_loc_nki import moe_fp8_rows_tkg_loc_a as kernel
         elif m128:  # gpu-mtp plan 4: block-scaled experts at 64 < M <= 128 (plan 12's native M 128 kernel; control)
             from .moe_fp8_m128_nki import moe_fp8_rows_tkg_m128 as kernel
         else:
@@ -931,14 +933,59 @@ def _make_fp8_active_kernel(r4: bool = False, pc: bool = False, m128: bool = Fal
 _FP8_ACTIVE = _make_fp8_active_kernel()  # built at import time: defining an nki.jit kernel while dynamo traces fails
 _FP8_ACTIVE_PC = _make_fp8_active_kernel(pc=True)  # the decode kernel of a per-channel shard (M <= 128)
 _FP8_ACTIVE_M128 = _make_fp8_active_kernel(m128=True)  # block-scaled shard at 64 < M <= 128 (the control)
+# glm-agentx-uc-c32 plan 38: the item-local decode kernel at 64 < M <= 128 (`moe_fp8_loc_nki`): "a" bitwise the M
+# <= 128 body above. Served where DECODE_LOCAL names a form (the profile's `moe_local`, set by the Engine:
+# `set_decode_local`).
+LOC_FORMS = ("a",)
+_FP8_ACTIVE_LOC = {f: _make_fp8_active_kernel(loc=f) for f in LOC_FORMS}
+DECODE_LOCAL = ""  # "" (the M <= 128 body) or a LOC_FORMS form; module level, read while the regions are traced
 
 
-def _active_kernel(w, M: int = 0):
+def set_decode_local(form: str) -> None:
+    """Plan 38: serve the item-local decode kernel `form` ("a"; "" off) at 64 < M <= 128 gathered rows. The
+    Engine calls it from its config (EngineConfig.moe_local, the profile's), on every rank before any region is
+    traced; M <= 64 and per-channel shards are unaffected."""
+    global DECODE_LOCAL
+    form = form or ""
+    if form and form not in LOC_FORMS:
+        raise ValueError(f"moe_local must be one of {LOC_FORMS} or '' (off), got {form!r}")
+    DECODE_LOCAL = form
+
+
+def _active_kernel(w, M: int = 0, local: str | None = None):
     """The routed-row decode kernel for shard w and M gathered rows: `moe_fp8_rows_tkg_m128_pc` on a per-channel shard
-    (any M <= 128), else the block one (`moe_fp8_rows_tkg` up to 64 rows, plan 12's `moe_fp8_rows_tkg_m128` above)."""
+    (any M <= 128), else the block one (`moe_fp8_rows_tkg` up to 64 rows, plan 12's `moe_fp8_rows_tkg_m128` above;
+    plan 38: above 64 rows the item-local form `local`, default DECODE_LOCAL, when one is set)."""
     if is_pc(w):
         return _FP8_ACTIVE_PC
-    return _FP8_ACTIVE_M128 if M > BLOCK_MAX_M else _FP8_ACTIVE
+    if M <= BLOCK_MAX_M:
+        return _FP8_ACTIVE
+    form = DECODE_LOCAL if local is None else local
+    return _FP8_ACTIVE_LOC[form] if form else _FP8_ACTIVE_M128
+
+
+PAD_ROWS = ACTIVE_MAX_M  # plan 11's padded control: 64 < M < 128 gathered rows on the M 128 kernel's 128 rows
+
+
+def kernel_rows(M: int, m_kernel: int | None = None) -> int:
+    """The routed decode kernels' row count for M gathered rows. glm-agentx-uc-c32 plan 34: M itself (the M <= 128 body,
+    `moe_fp8_m128_nki` block and per-channel, splits its down / scatter PSUM tiles with ceil division, so the
+    decode-only replica's 24-row verify, M 96, runs natively on M 128's split structure). m_kernel: an explicit row
+    count >= M (the control: PAD_ROWS for plan 11's form, which padded 64 < M < 128 to 128 rows while plan 12's floor
+    split refused M 96: "down / scatter PSUM split IL=8 M=96 TS=1 SS=1")."""
+    if m_kernel is None:
+        return M
+    if not M <= m_kernel <= ACTIVE_MAX_M:
+        raise ValueError(f"kernel rows {m_kernel} for {M} gathered rows: need M <= rows <= {ACTIVE_MAX_M}")
+    return m_kernel
+
+
+def _pad_rows(t, M: int):
+    """Plan 11: t [m, ...] with M - m zero rows appended (t itself when m == M). The extra rows get no work item (the
+    fused path: validity 0, so no routing weight, `keep_routing`; the torch glue: no item columns, `row_items`
+    m_kernel), so every real row's partial is computed on its own as before (i15 plan 2: rows are independent); the
+    output keeps the real rows only. Plan 34: used by the padded control only (`kernel_rows` m_kernel)."""
+    return t if t.shape[0] == M else torch.cat([t, t.new_zeros((M - t.shape[0],) + tuple(t.shape[1:]))])
 
 
 def _make_route_kernel(debug: bool = False, own: bool = False):
@@ -996,7 +1043,7 @@ def local_affinities_dense(wts, ids, slot_ids):
     return torch.where(hit, wts.float().unsqueeze(-1), 0.0).sum(1)
 
 
-def row_items(aff, Tb: int, rows=None):
+def row_items(aff, Tb: int, rows=None, m_kernel: int | None = None):
     """The kernel's work items from dense local affinities aff [M, E_L] fp32 (0 = unselected), built on device with
     static shapes, no scatter and no host read.
 
@@ -1012,7 +1059,9 @@ def row_items(aff, Tb: int, rows=None):
     with `where` (one nonzero term per sum: exact). The clamps change nothing for valid input; they keep every
     runtime DMA offset of the kernel in range whatever the input.
     rows: plan 4, the weight row of each slot (item_e names rows: the 12 decode slots of the 13-row stack, see
-    `moe_placement.decode_slot_rows`); None = the slot index."""
+    `moe_placement.decode_slot_rows`); None = the slot index.
+    m_kernel: glm-agentx-uc-c32 plan 11, the kernel's row count (`kernel_rows`, >= M; None = M): G / GT get its row
+    columns, rows M .. m_kernel - 1 in no item (zero columns); the items, W and affR are M's."""
     M, EL = aff.shape
     f32 = torch.float32
     dev = aff.device
@@ -1041,8 +1090,12 @@ def row_items(aff, Tb: int, rows=None):
     top = EL - 1 if rows is None else max(rows)
     item_e = torch.cat([item_e, zero.view(1)]).clamp(0, top).to(torch.int32).view(W + 1, 1)
     n = nch.sum().clamp(0, W).to(torch.int32).view(1, 1)
-    Gx = torch.cat([G.reshape(W, M * Tb), G.new_zeros(1, M * Tb)])  # + the all-zero row W (read after the last item)
-    return Gx.to(torch.bfloat16), G.transpose(1, 2).reshape(W, Tb * M).to(torch.bfloat16), affR, item_e, n
+    Mk = M if m_kernel is None else m_kernel
+    if Mk != M:  # plan 11: the kernel's extra rows (computed here, never an input's rows: neuronx-cc 2.28 fails a
+        # graph input [96, 9] fp32 concatenated to 128 rows, NCC_IBIR243 "Access pattern out of bounds")
+        G = torch.cat([G, G.new_zeros(W, Mk - M, Tb)], 1)
+    Gx = torch.cat([G.reshape(W, Mk * Tb), G.new_zeros(1, Mk * Tb)])  # + the all-zero row W (read after the last item)
+    return Gx.to(torch.bfloat16), G.transpose(1, 2).reshape(W, Tb * Mk).to(torch.bfloat16), affR, item_e, n
 
 
 def first_item_expert(aff, Tb: int, rows=None):
@@ -1089,11 +1142,13 @@ def stack_weights(w) -> tuple:
 def kernel_args(x, aff, w, r4: bool = False):
     """The kernel's inputs for rows x [M, H] bf16 and dense local affinities aff [M, E_L] fp32: the rows,
     `kernel_weights`, and the per-call work items (`row_items`); the default kernel also takes e_first
-    (`first_item_expert`, i15 plan 13: item 0's expert, the prologue's gate|up prefetch key), the control does not."""
-    M = x.shape[0]
+    (`first_item_expert`, i15 plan 13: item 0's expert, the prologue's gate|up prefetch key), the control does not.
+    glm-agentx-uc-c32 plan 11: x may carry more rows than aff (the kernel's rows, `kernel_rows`): the items are aff's
+    rows', the extra rows in none."""
+    M = aff.shape[0]
     Tb = item_rows(M)
     e_first = None if r4 else first_item_expert(aff, Tb)  # first in program order: it gates the kernel's prologue DMA
-    G, GT, affR, item_e, n = row_items(aff, Tb)
+    G, GT, affR, item_e, n = row_items(aff, Tb, m_kernel=x.shape[0])
     args = (x.contiguous(),) + kernel_weights(w, r4) + (G, GT, affR, item_e, n)
     return args if r4 else args + (e_first,)
 
@@ -1233,21 +1288,30 @@ def route_vs_reference(x, w_cpu, outs, ids_other=None) -> dict:
     return res
 
 
-def routed_fp8_active_fused(x, w, keep=None):
+def routed_fp8_active_fused(x, w, keep=None, m_kernel: int | None = None, local: str | None = None):
     """i15 plan 21: `routed_fp8_active` with the routing and the work items computed by the routing kernel
-    (`route_tables`) instead of the torch glue: the routed-row kernel (unchanged) on its tables. -> fp32 [M, H]."""
+    (`route_tables`) instead of the torch glue: the routed-row kernel (unchanged) on its tables. -> fp32 [M, H].
+    m_kernel (plan 34): the kernels' row count (`kernel_rows`; None: M, native; PAD_ROWS: plan 11's padded control).
+    local (plan 38): the item-local form above 64 rows (`_active_kernel`; None: DECODE_LOCAL, the served one; "": the
+    M <= 128 body, the self-test's parent reference)."""
+    M = x.shape[0]
+    Mk = kernel_rows(M, m_kernel)
+    if Mk != M:  # plan 11: zero rows of validity 0 up to the kernels' row count (`kernel_rows`)
+        keep = torch.ones(M, 1, dtype=torch.float32, device=x.device) if keep is None else keep
+        x, keep = _pad_rows(x, Mk), _pad_rows(keep, Mk)
     tables = route_tables(x, w, keep)
     args = (x.contiguous(),) + (stack_weights(w) if owner_on(w) else kernel_weights(w)) + tuple(tables)
     if _FP8_ACTIVE_OVERRIDE is not None:
         parts = _FP8_ACTIVE_OVERRIDE(*args)
-    elif _active_kernel(w, x.shape[0]) is None:
+    elif _active_kernel(w, x.shape[0], local) is None:
         raise RuntimeError("routed_fp8_active_fused needs the NKI kernel (nki / libtorch_neuronx_lite not importable)")
     else:
-        parts = _active_kernel(w, x.shape[0])[KERNEL_PROGS](*args)
-    return parts.sum(0).t()
+        parts = _active_kernel(w, x.shape[0], local)[KERNEL_PROGS](*args)
+    y = parts.sum(0).t()
+    return y if Mk == M else y[:M]
 
 
-def routed_fp8_active(x, aff, w):
+def routed_fp8_active(x, aff, w, m_kernel: int | None = None, local: str | None = None):
     """This rank's routed experts over their routed rows only: the NKI kernel `moe_fp8_nki.moe_fp8_rows_tkg` on the
     LNC2 grid loops over the work items of `row_items` (a runtime trip count): each item is one active local expert and
     up to ITEM_ROWS of its routed rows, gathered exactly on TensorE; the expert's FP8 bytes are streamed once per item
@@ -1257,18 +1321,24 @@ def routed_fp8_active(x, aff, w):
     projection (whose bf16 input is scattered back to the rows exactly); the two programs' fp32 partials summed in
     fp32. -> fp32 [M, H]. M outside (0, ACTIVE_MAX_M] or a missing kernel raise (there is no fallback). Round 7: the
     refined kernel (block-interleaved stationaries, one fused scale-accumulate per PSUM tile; same numerics, same DMA
-    forms, same work items)."""
+    forms, same work items). m_kernel (plan 34): the kernel's row count (`kernel_rows`; None: M, native; PAD_ROWS:
+    plan 11's padded control). local (plan 38): the item-local form above 64 rows (`_active_kernel`; None: the served
+    DECODE_LOCAL; "": the M <= 128 body)."""
     M = x.shape[0]
     if not 0 < M <= ACTIVE_MAX_M:
         raise ValueError(f"routed_fp8_active needs 0 < M <= {ACTIVE_MAX_M} gathered rows, got {M}")
+    Mk = kernel_rows(M, m_kernel)
+    if Mk != M:  # plan 11: zero rows up to the kernel's row count (`kernel_rows`), in no work item (`kernel_args`)
+        x = _pad_rows(x, Mk)
     args = kernel_args(x, aff, w)
     if _FP8_ACTIVE_OVERRIDE is not None:
         parts = _FP8_ACTIVE_OVERRIDE(*args)
-    elif _active_kernel(w, x.shape[0]) is None:
+    elif _active_kernel(w, x.shape[0], local) is None:
         raise RuntimeError("routed_fp8_active needs the NKI kernel (nki / libtorch_neuronx_lite not importable)")
     else:
-        parts = _active_kernel(w, x.shape[0])[KERNEL_PROGS](*args)
-    return parts.sum(0).t()
+        parts = _active_kernel(w, x.shape[0], local)[KERNEL_PROGS](*args)
+    y = parts.sum(0).t()
+    return y if Mk == M else y[:M]
 
 
 def routed_fp8_rows_r4(x, aff, w):
@@ -1475,3 +1545,25 @@ IMPLS = {  # op -> impl -> callable (same convention as the other op modules; th
 }
 
 ffn_partial = ffn_auto
+
+
+# glm-agentx-uc-c64 plan 7: the exception to "ipz serves M <= 8192" (issue 17; ops/moe.md), C64's prefill pool, whose steps
+# mostly have 3-4 busy DP groups (above the ~12-tile break-even): 4096 < M <= 8192 runs ipr, whose bf16 twin iprbh starts
+# from the shared partial born bf16 (no fp32 partial, no cast after the kernel). At the module's end on purpose: the line
+# numbers above are part of every profile's compile-cache keys.
+PREFILL_BY_M_DEFAULT = PREFILL_BY_M
+PREFILL_BY_M_M8192_BF16 = ((4096, "fp8_prefill_ipz"), (8192, "fp8_prefill_ipr")) + PREFILL_BY_M_DEFAULT[1:]
+
+
+def set_prefill_m8192_bf16(on: bool) -> None:
+    """Serve the prefill MoE at 4096 < M <= 8192 gathered rows with ipr / iprbh (PREFILL_BY_M_M8192_BF16), or (off) the
+    default table."""
+    global PREFILL_BY_M
+    PREFILL_BY_M = PREFILL_BY_M_M8192_BF16 if on else PREFILL_BY_M_DEFAULT
+
+
+def set_profile_forms(ecfg) -> None:
+    """The profile's kernel choices of this module, from the engine config: the Engine calls it on every rank before any
+    region is traced. EngineConfig.moe_local -> DECODE_LOCAL, moe_prefill_m8192_bf16 -> PREFILL_BY_M."""
+    set_decode_local(getattr(ecfg, "moe_local", "") or "")
+    set_prefill_m8192_bf16(bool(getattr(ecfg, "moe_prefill_m8192_bf16", False)))
