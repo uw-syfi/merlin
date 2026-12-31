@@ -1,0 +1,17 @@
+{
+ "suite": "agentx",
+ "profile": "AGENTX_UC_C64",
+ "allowed_chips": [
+  8,
+  16
+ ],
+ "measurement": {
+  "concurrency": 64,
+  "num_dataset_entries": 393,
+  "benchmark_grace_period_s": 30,
+  "headline": "agentx_uc_c64_tput_per_chip",
+  "headline_source": "tput_per_chip",
+  "headline_unit": "tok/s/chip",
+  "note": "SemiAnalysis's published AgentX settings (inferencex.semianalysis.com/infx/agentx/methodology, read 2026-12-24): the harness's `agentx` preset with its one-hour profiling window (c64.json: 3600 s), all 393 sessions, each lane starting at a seeded point 25-75% into its trace, 10 warm-up requests per lane, warm-up grace 1800 s, benchmark grace 30 s, seed 42, server token counts; no --unsafe-override. The run must come back submission_valid with zero request errors and zero context overflows (stricter than the harness's 10% and 1% limits), else both objectives are 0."
+ }
+}

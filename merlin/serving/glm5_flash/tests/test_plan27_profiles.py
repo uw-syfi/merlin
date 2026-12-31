@@ -44,6 +44,7 @@ def test_profile_table():
         {"R1", "TRN2_1CHIP"} | {f"C{n}" for n in NS} | {"AGENTX_C22", "AGENTX_C1", "AGENTX_UC_C32", "AGENTX_UC_C16",
                                                          "AGENTX_UC_C1", "AGENTX_UC_PD_PREFILL", "AGENTX_UC_C32_D"}
         | {"AGENTX_UC_C32_COLO", "AGENTX_UC_C32_PD_P", "AGENTX_UC_C32_PD_D"}  # glm-agentx-uc-c32 plan 15 (P/D)
+        | {"AGENTX_UC_C64"}  # AGENTX_UC_C32's deployment at 64 lanes (tests/test_agentx_uc_c64.py)
     ) and S.PROFILE == "R1"
     r1 = S.PROFILES["R1"]
     assert r1.concurrency is None and r1.rows_per_group is None and r1.decode_buckets == S.DECODE_BUCKETS == (8, 16)

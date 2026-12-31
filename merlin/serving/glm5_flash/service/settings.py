@@ -457,6 +457,10 @@ PROFILES["AGENTX_UC_C32_PD_D"] = replace(PROFILES["AGENTX_UC_C32_D"], name="AGEN
                                          decode_admit=AGENTX_UC_PD_D_ADMIT, moe_local=AGENTX_UC_PD_D_MOE_LOCAL)
 PROFILES["AGENTX_UC_C32_COLO"] = replace(PROFILES["AGENTX_UC_C32"], name="AGENTX_UC_C32_COLO")
 PROFILES["AGENTX_UC_C32"] = replace(PROFILES["AGENTX_UC_C32"], pd=("AGENTX_UC_C32_PD_P", "AGENTX_UC_C32_PD_D"))
+# glm-agentx-uc-c64, the base: AGENTX_UC_C32's deployment at bench_concurrency 64, on the same two pool profiles (so the
+# same engine configs, warm shapes and compile-cache keys). The pools seat 32 prefills (8 per DP group) and 24 decodes
+# (6 per DP group); the other lanes' requests wait in the pools' queues, which have no timeout.
+PROFILES["AGENTX_UC_C64"] = replace(PROFILES["AGENTX_UC_C32"], name="AGENTX_UC_C64", concurrency=64)
 PD_ROLES = ("prefill", "decode")  # the pools of a Profile.pd deployment, in order (pool k on the k-th 32 cores' chips)
 PROFILE_ENV = "GLM_PROFILE"  # set by the frontend from `--profile` for its rank processes
 
